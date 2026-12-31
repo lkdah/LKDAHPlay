@@ -1,13 +1,15 @@
 package com.shilapi.xcertplay.orchestration
 
 /**
- * What to do with the configurations a wired iPhone offers once USB permission is granted.
+ * What to do with the configuration the wired iPhone offers once USB permission is granted.
  *
- * iOS 17 and later offer USBMUX and NCM outside CarPlay mode too: an iPhone 12 Pro Max on iOS 26
- * listed five configurations, and the fifth had both but no Apple Ethernet interface (#634).
- * DiPlay used it as it was. iAP2 and StartSession succeeded, but the iPhone never opened AirPlay.
- * After one CarPlay mode request the same iPhone re-enumerated with configuration 6 and worked.
- * So a configuration without Apple Ethernet is used only after the mode request was tried.
+ * iOS 17 and later offer USBMUX and NCM outside CarPlay mode too: an iPhone on iOS 26 listed five
+ * configurations, and the fifth had both but no Apple Ethernet interface (upstream #634). DiPlay
+ * used it as it was; iAP2 and StartSession succeeded, but the iPhone never opened AirPlay. After
+ * one CarPlay mode request the same iPhone re-enumerated with its CarPlay configuration and worked.
+ * So a configuration without Apple Ethernet is used only after the mode request was tried. On this
+ * car the same split shows up as configuration 5 (USBMUX+NCM, short NTB answers) versus 6
+ * (CarPlay), docs/_digest/117 §4ter.
  */
 internal enum class WiredConfigurationAction(val diagnostic: String) {
     USE("reuse-descriptors"),
@@ -26,10 +28,7 @@ internal enum class WiredConfigurationAction(val diagnostic: String) {
             carPlayMode: Boolean,
             transitionsTried: Int,
             maximumTransitions: Int,
-            sessionAlreadyStarted: Boolean = false,
-        ) = when {
-            // The mode a session DiPlay ended itself left behind takes no new session (#335; WiredSessionMemory).
-            found && carPlayMode && sessionAlreadyStarted && transitionsTried == 0 -> REQUEST_TRANSITION
+        ): WiredConfigurationAction = when {
             found && carPlayMode -> USE
             found && transitionsTried > 0 -> USE_WITHOUT_APPLE_ETHERNET
             transitionsTried < maximumTransitions -> REQUEST_TRANSITION
@@ -37,10 +36,9 @@ internal enum class WiredConfigurationAction(val diagnostic: String) {
         }
 
         /**
-         * An iPhone that rejects the mode request (iOS 12 and 15 do, #509, #455, and so does a
-         * locked one, #100) is still tried on the configuration it offered, as before.
+         * An iPhone that rejects the mode request (iOS 12 and 15 do, #509/#455, and so does a
+         * locked one, #100) is still tried on the configuration it offers, as before.
          */
-        fun fallbackAfterRejection(found: Boolean, carPlayMode: Boolean, sessionAlreadyStarted: Boolean = false): Boolean =
-            found && (!carPlayMode || sessionAlreadyStarted)
+        fun fallbackAfterRejection(found: Boolean, carPlayMode: Boolean): Boolean = found && !carPlayMode
     }
 }

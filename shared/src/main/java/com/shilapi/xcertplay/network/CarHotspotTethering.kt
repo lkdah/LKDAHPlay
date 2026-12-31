@@ -1,9 +1,9 @@
 package com.shilapi.xcertplay.network
 
 import android.content.Context
+import android.net.ConnectivityManager
 import android.os.Bundle
 import android.os.ResultReceiver
-import android.provider.Settings
 import com.shilapi.xcertplay.adb.AdbKeys
 import com.shilapi.xcertplay.adb.LocalAdb
 import java.lang.reflect.InvocationTargetException
@@ -11,9 +11,9 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.locks.ReentrantLock
+import com.shilapi.xcertplay.compat.systemService
 
-/** Uses the car's saved hotspot configuration. This never stops a running hotspot and never writes
- *  the saved configuration; writes happen once from the settings screen, after the driver confirms. */
+/** Uses the car's saved hotspot configuration. This never stops or reconfigures the hotspot. */
 object CarHotspotTethering {
     private val startupLock = ReentrantLock()
     enum class Result(val diagnostic: String) {
@@ -25,10 +25,8 @@ object CarHotspotTethering {
         CANCELLED("Hotspot startup was cancelled"),
     }
 
-    fun permitted(context: Context): Boolean = Settings.System.canWrite(context)
-
-    /** Whether this Android version lets an app with [permitted] access start tethering itself, without ADB. */
-    fun appStartSupported(): Boolean = PlatformTetheringStart.supported()
+    // CS11: 4.4 上 WRITE_SETTINGS 安装即授予
+    fun permitted(context: Context): Boolean = true
 
     /** Blocking; serialize startup and connection requests, checking cancellation after acquiring the lock. */
     fun enable(
@@ -40,13 +38,14 @@ object CarHotspotTethering {
         val deadline = System.nanoTime() + timeoutMillis * 1_000_000L
         val observedAdbState = AtomicReference<Boolean?>()
         val startReflection: (ResultReceiver) -> Unit = { receiver ->
-            try {
-                PlatformTetheringStart.start(context, receiver, log)
-            } catch (error: Exception) {
-                // #616: the report did not say which start path failed.
-                log("car hotspot: Android start request failed ${describe(error)}")
-                throw error
-            }
+            val service = ConnectivityManager::class.java.getDeclaredField("mService")
+                .apply { isAccessible = true }
+                .get(context.systemService(ConnectivityManager::class.java))
+                ?: throw NoSuchMethodException("Connectivity service unavailable")
+            service.javaClass.getMethod(
+                "startTethering", Int::class.javaPrimitiveType, ResultReceiver::class.java,
+                Boolean::class.javaPrimitiveType, String::class.java,
+            ).invoke(service, 0, receiver, false, context.packageName)
         }
         val startAdb: () -> Boolean = {
             val client = AtomicReference<LocalAdb?>()
@@ -55,38 +54,28 @@ object CarHotspotTethering {
                 val adb = LocalAdb(AdbKeys.load(context))
                 client.set(adb)
                 adb.use {
-                    val access = if (isCancelled() || Thread.currentThread().isInterrupted || System.nanoTime() >= deadline) null
-                        else adb.connect(mayAsk = false)
-                    if (access != null && access != LocalAdb.Access.READY) log("car hotspot: ADB access=$access")
-                    if (access != LocalAdb.Access.READY) false
+                    if (isCancelled() || Thread.currentThread().isInterrupted || System.nanoTime() >= deadline) false
+                    else if (adb.connect(mayAsk = false) != LocalAdb.Access.READY) false
                     else CarHotspotAdbFallback.start(deadline, isCancelled,
-                        state = { CarHotspotStatus.isEnabled(context) }, shell = adb::shell, log = log,
-                        helper = shellTetheringHelper(context))
+                        state = { CarHotspotStatus.isEnabled(context) }, shell = adb::shell, log = log)
                         .also { if (it) observedAdbState.set(true) }
                 }
             }
         }
-        return enableUntil(
+        // 4.4 车机（CS11）：先试反射 setWifiApEnabled（无 shell、安装即授予权限），再退回本地 ADB。
+        val startLegacy: () -> Boolean = { LegacySoftApControl.requestEnable(context, log) }
+        val startFallback: () -> Boolean = { startLegacy() || startAdb() }
+        val result = enableUntil(
             deadline,
             isCancelled,
             { permitted(context) },
             stateWithAdbObservation({ CarHotspotStatus.isEnabled(context) }, observedAdbState),
-            startFallback = startAdb,
+            startFallback = startFallback,
             start = startReflection,
-        ).also {
-            if (it != Result.READY && it != Result.CANCELLED)
-                log("car hotspot: Android state=${CarHotspotStatus.isEnabled(context) ?: "unknown"} writeSettings=${permitted(context)}")
-            log("car hotspot auto-enable: ${it.diagnostic}")
-        }
-    }
-
-    /** The shell's own tethering call ([CarHotspotStartMain]), for firmware without a hotspot command. */
-    private fun shellTetheringHelper(context: Context): String = CarHotspotStartMain.command(context.applicationInfo.sourceDir)
-
-    internal fun describe(error: Throwable): String {
-        val cause = (error as? InvocationTargetException)?.targetException ?: error
-        val reason = cause.javaClass.simpleName + (cause.message?.let { ": ${it.take(100)}" } ?: "")
-        return if (cause === error) reason else "${error.javaClass.simpleName} caused by $reason"
+        )
+        // legacy 路径为开热点可能临时关掉了 Wi-Fi 客户端；最终未就绪时恢复。
+        if (result != Result.READY) LegacySoftApControl.restoreWifiClientIfNeeded(context, log)
+        return result.also { log("car hotspot auto-enable: ${it.diagnostic}") }
     }
 
     /** An ADB observation supplements hidden platform status, but never overrides a current off state. */

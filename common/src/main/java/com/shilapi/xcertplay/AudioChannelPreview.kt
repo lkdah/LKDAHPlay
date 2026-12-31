@@ -1,7 +1,7 @@
 package com.shilapi.xcertplay
 
-import android.media.AudioAttributes
 import android.media.AudioFormat
+import android.media.AudioManager
 import android.media.AudioTrack
 import android.os.Handler
 import android.os.Looper
@@ -12,12 +12,13 @@ import java.util.concurrent.Future
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.sin
+import com.shilapi.xcertplay.compat.WorkerThreads
 
 /** Plays one short tone through the same legacy stream route used by CarPlay audio. */
 internal class AudioChannelPreview(private val onUnavailable: (Int) -> Unit) : Closeable {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val worker = Executors.newSingleThreadExecutor { task ->
-        Thread(task, "diplay-channel-preview").apply { isDaemon = true }
+        WorkerThreads.create(task, "diplay-channel-preview").apply { isDaemon = true }
     }
     private val generation = AtomicInteger()
     private val activeTrack = AtomicReference<AudioTrack?>()
@@ -40,43 +41,25 @@ internal class AudioChannelPreview(private val onUnavailable: (Int) -> Unit) : C
                 )
                 check(minimum > 0) { "No PCM output buffer is available" }
                 val bufferBytes = maxOf(minimum, SAMPLE_RATE / 10 * 2)
-                val built = if (channel == 0) {
-                    AudioTrack.Builder()
-                        .setAudioAttributes(
-                            AudioAttributes.Builder()
-                                .setUsage(if (navigation) AudioAttributes.USAGE_ASSISTANCE_NAVIGATION_GUIDANCE
-                                    else AudioAttributes.USAGE_MEDIA)
-                                .setContentType(if (navigation) AudioAttributes.CONTENT_TYPE_SPEECH
-                                    else AudioAttributes.CONTENT_TYPE_MUSIC)
-                                .build(),
-                        )
-                        .setAudioFormat(
-                            AudioFormat.Builder()
-                                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                                .setSampleRate(SAMPLE_RATE)
-                                .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
-                                .build(),
-                        )
-                        .setTransferMode(AudioTrack.MODE_STREAM)
-                        .setBufferSizeInBytes(bufferBytes)
-                        .build()
-                } else {
-                    // Match playback and let the head unit handle vendor-specific stream types.
-                    @Suppress("DEPRECATION")
-                    AudioTrack(channel, SAMPLE_RATE, AudioFormat.CHANNEL_OUT_MONO,
-                        AudioFormat.ENCODING_PCM_16BIT, bufferBytes, AudioTrack.MODE_STREAM)
-                }
+                // Match playback and let the head unit handle vendor-specific stream types.
+                // CS11: channel==0 退为 STREAM_MUSIC
+                val streamType = if (channel != 0) channel else AudioManager.STREAM_MUSIC
+                @Suppress("DEPRECATION")
+                val built = AudioTrack(streamType, SAMPLE_RATE, AudioFormat.CHANNEL_OUT_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT, bufferBytes, AudioTrack.MODE_STREAM)
                 track = built
                 check(built.state == AudioTrack.STATE_INITIALIZED) { "Audio output did not initialize" }
                 if (closed || generation.get() != request) return@submit
                 activeTrack.set(built)
-                built.setVolume(0.6f)
+                // CS11: 4.4 走 setStereoVolume
+                @Suppress("DEPRECATION")
+                built.setStereoVolume(0.6f, 0.6f)
                 built.play()
                 var written = 0
                 while (written < pcm.size && !closed && generation.get() == request) {
-                    val count = built.write(
-                        pcm, written, minOf(4096, pcm.size - written), AudioTrack.WRITE_BLOCKING,
-                    )
+                    val length = minOf(4096, pcm.size - written)
+                    // CS11: 4.4 用 3 参阻塞写
+                    val count = built.write(pcm, written, length)
                     check(count > 0) { "Could not write preview tone" }
                     written += count
                 }

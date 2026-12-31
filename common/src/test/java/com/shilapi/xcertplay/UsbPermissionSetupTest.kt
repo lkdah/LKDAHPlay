@@ -4,7 +4,7 @@ import android.app.AlertDialog
 import android.os.Looper
 import android.provider.Settings
 import com.shilapi.xcertplay.adb.LocalAdb
-import java.io.File
+import java.nio.file.Files
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.CopyOnWriteArrayList
@@ -65,13 +65,12 @@ class UsbPermissionSetupTest {
         assertFalse(result.complete)
     }
 
-    @Test fun preexistingUsagePermissionDoesNotHideOtherFailures() {
+    @Test fun preexistingOverlayPermissionDoesNotHideOtherFailures() {
         val client = FakeClient().apply { output = null }
-        val result = operation(client) { it == UsbPermissionSetup.Permission.USAGE }.run()
-        assertTrue(result.verified.getValue(UsbPermissionSetup.Permission.USAGE))
+        val result = operation(client) { it == UsbPermissionSetup.Permission.OVERLAY }.run()
+        assertTrue(result.verified.getValue(UsbPermissionSetup.Permission.OVERLAY))
         assertFalse(result.verified.getValue(UsbPermissionSetup.Permission.ACCESSIBILITY))
-        assertFalse(result.verified.getValue(UsbPermissionSetup.Permission.OVERLAY))
-        assertEquals(2, client.commands.size)
+        assertEquals(1, client.commands.size)
         assertFalse(result.complete)
     }
 
@@ -82,7 +81,7 @@ class UsbPermissionSetupTest {
         }
         val result = operation(client) { it in allowed }.run()
         assertTrue(result.complete)
-        assertEquals(3, client.commands.size)
+        assertEquals(2, client.commands.size)
     }
 
     @Test fun cancelBeforeClientCreationDoesNoWork() {
@@ -131,7 +130,6 @@ class UsbPermissionSetupTest {
     @Test fun manualCommandUsesTheSamePreservingGrantAndIncludesOverlay() {
         val command = UsbPermissionSetup.manualCommand(context.packageName)
         assertTrue(command.contains("settings get secure enabled_accessibility_services"))
-        assertTrue(command.contains("GET_USAGE_STATS allow"))
         assertTrue(command.contains("SYSTEM_ALERT_WINDOW allow"))
         // Execute the exact copied command using an adb shell fixture, including its outer quoting.
         val target = "${context.packageName}/com.shilapi.xcertplay.UsbAutoConfirmService"
@@ -193,25 +191,19 @@ class UsbPermissionSetupTest {
             "; printf '%s' \"\$saved\" ); result=\$?; if [ \"\$result\" != 0 ]; then printf UNCHANGED; fi;"
     )
 
-    @Test fun shellHarnessPreservesQuotedArgumentsAndLiteralMetacharacters() {
-        assertEquals("two words\n\"quoted\"\n\$literal", runShell(
-            "printf '%s\\n' 'two words' '\"quoted\"'; printf '%s' '\$literal'",
-        ))
-    }
-
     private fun runShell(script: String): String {
-        val gitShell = File(System.getenv("ProgramFiles") ?: "C:/Program Files", "Git/bin/sh.exe")
-        val shell = System.getenv("DIPLAY_TEST_SHELL")
-            ?: if (File.separatorChar == '\\' && gitShell.isFile) gitShell.absolutePath else "sh"
-        // Windows reconstructs the -c argument and can strip its embedded quotes.
-        // Stdin delivers the exact Android shell command, without a host command-line parser.
-        val process = ProcessBuilder(shell).redirectErrorStream(true).start()
-        try {
-            process.outputStream.bufferedWriter(Charsets.UTF_8).use { it.write(script + "\n") }
+        // The script has to reach sh byte-exact. Passing it as a Windows command-line argument
+        // (`sh -c <script>`) lets MSYS2's argument conversion consume one level of double quotes,
+        // which turns a correct command into a shell syntax error and hides whether the command
+        // itself is right. Feed the same bytes through stdin instead.
+        val file = Files.createTempFile("diplay-usb-permission", ".sh")
+        return try {
+            file.toFile().writeBytes(script.toByteArray(Charsets.UTF_8))
+            val process = ProcessBuilder("sh").redirectInput(file.toFile()).redirectErrorStream(true).start()
             assertTrue(process.waitFor(3, TimeUnit.SECONDS))
-            return process.inputStream.bufferedReader(Charsets.UTF_8).readText()
+            process.inputStream.bufferedReader().readText()
         } finally {
-            process.destroy()
+            file.toFile().delete()
         }
     }
 

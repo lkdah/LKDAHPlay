@@ -1,11 +1,11 @@
 package com.shilapi.xcertplay.settings
 
 import android.graphics.Color
+import android.graphics.drawable.GradientDrawable
 import android.view.View
 import android.view.ViewGroup
 import android.widget.RadioButton
 import android.widget.TextView
-import com.shilapi.xcertplay.DiPlayPalette
 import com.shilapi.xcertplay.airplay.CarPlayDisplayScale
 import com.shilapi.xcertplay.orchestration.MfiTarget
 import com.shilapi.xcertplay.orchestration.WirelessHotspotMode
@@ -38,11 +38,11 @@ class SettingsWidgetsTest {
         val row = ConnectionSettingsSection.createMfiTargetChoice(context, MfiTarget.LOCAL,
             onSelected = saved::add)
         assertTrue(saved.isEmpty())
-        val target = views(row.container).filterIsInstance<RadioButton>().first { it.tag == MfiTarget.USB_CH341 }
+        val target = views(row.container).filterIsInstance<RadioButton>().first { it.tag == MfiTarget.REMOTE }
         row.radioGroup.check(target.id)
         row.radioGroup.check(target.id)
         row.radioGroup.clearCheck()
-        assertEquals(listOf(MfiTarget.USB_CH341), saved)
+        assertEquals(listOf(MfiTarget.REMOTE), saved)
     }
 
     @Test fun resolutionDisplayAndSliderStayWithinTheSameRangeWithoutSavingDuringConstruction() {
@@ -61,100 +61,69 @@ class SettingsWidgetsTest {
         }
     }
 
-    @Test fun overlayKeepsTheExistingGreenControlsAndLabelMetrics() {
+    /**
+     * The overlay keeps the monochrome tokens and the label-only metrics, and now shows a description
+     * too when the caller supplies one.
+     *
+     * The description is the point: the overlay used to drop it, so the same switch explained itself on
+     * the settings page and said nothing in the three-finger panel, and the panel drew its own prose
+     * with a hardcoded colour from the retired palette (docs/_digest/60).
+     */
+    @Test fun overlayUsesTheMonochromeTokensAndLabelMetrics() {
         val row = ConnectionSettingsSection.createWirelessCarPlayRow(context, true, onChanged = {})
-        val label = (row.rowView as ViewGroup).getChildAt(0) as TextView
-        assertEquals(20f, label.textSize / context.resources.displayMetrics.scaledDensity, 0.01f)
+        val texts = views(row.rowView).filterIsInstance<TextView>().filter { it !== row.switch }.toList()
+        // Label first, then the description the section passes for this row.
+        assertEquals(2, texts.size)
+        val label = texts[0]
+        val description = texts[1]
+        // 18 sp, the size every overlay row label uses: a switch, a choice and a slider label all read at
+        // the same rank. The wireless row used to ask for 20 sp and stood out in the panel.
+        assertEquals(18f, label.textSize / context.resources.displayMetrics.scaledDensity, 0.01f)
         assertFalse(label.includeFontPadding)
-        assertEquals(Color.rgb(170, 180, 190), label.currentTextColor)
-        assertEquals(Color.rgb(127, 205, 154), row.switch.thumbTintList!!.getColorForState(
-            intArrayOf(android.R.attr.state_enabled, android.R.attr.state_checked), 0))
+        assertEquals(SettingsTheme.OVERLAY.textSecondary, label.currentTextColor)
+        assertEquals(SettingsTheme.OVERLAY.textSecondary, description.currentTextColor)
+        // The switch is painted through drawables, not tint lists: `thumbTintList` is API 23+ and the CS11
+        // is API 19, where it is silently absent — which is how the head unit ended up drawing the
+        // framework's own Holo switch in colours this project never chose.
+        val thumb = row.switch.thumbDrawable as GradientDrawable
+        val track = row.switch.trackDrawable as GradientDrawable
+        // The checked thumb is `buttonText`, not `accent`. `accent` is also the *fill* of a primary button,
+        // and against the light `accentTrack` it measured about 1.9:1 — the driver reported the night
+        // switches as "contrast a bit small" on the car (2026-10-18). `buttonText` is the colour that is
+        // meant to sit on that family of fill, so the thumb-to-track contrast is roughly 8:1 in every theme.
+        assertEquals(SettingsTheme.OVERLAY.buttonText, thumb.color?.defaultColor)
+        assertEquals(SettingsTheme.OVERLAY.accentTrack, track.color?.defaultColor)
+        // What actually matters for the driver: the thumb must not vanish into its own track.
+        assertTrue(thumb.color!!.defaultColor != track.color!!.defaultColor)
         val heading = SettingsWidgets.createCategoryHeader(context, "Heading")
-        assertEquals(Color.rgb(127, 205, 154), heading.currentTextColor)
+        assertEquals(SettingsTheme.OVERLAY.accent, heading.currentTextColor)
         assertFalse(heading.includeFontPadding)
     }
 
-    @Test fun switchesUseTheLargeTrackAndMarkTheDisabledState() {
-        for (theme in SettingsTheme.entries) {
-            val switch = SettingsWidgets.createSwitchRow(context, "Title", "Details", false, theme, onChanged = {}).switch
-            switch.measure(View.MeasureSpec.UNSPECIFIED, View.MeasureSpec.UNSPECIFIED)
-            assertTrue(switch.measuredWidth >= theme.dp(context, 60))
-            assertTrue(switch.measuredHeight >= theme.dp(context, 34))
-            val enabledOff = switch.trackTintList!!.getColorForState(intArrayOf(android.R.attr.state_enabled), 0)
-            val disabled = switch.trackTintList!!.getColorForState(intArrayOf(), 0)
-            assertEquals(theme.trackOff, enabledOff)
-            assertNotEquals(enabledOff, disabled)
-        }
+    /** A row with no description stays label-only, so the overlay does not gain empty space. */
+    @Test fun anOverlayRowWithoutADescriptionRendersOnlyItsLabel() {
+        val row = SettingsWidgets.createSwitchRow(context, "Title", "", false,
+            SettingsTheme.OVERLAY, onChanged = {})
+        val texts = views(row.rowView).filterIsInstance<TextView>().filter { it !== row.switch }.toList()
+        assertEquals(listOf("Title"), texts.map { it.text.toString() })
     }
 
     @Test fun cardDescriptionsKeepMultilineSpacingAndTheirAccessibleTitle() {
         val row = SettingsWidgets.createSwitchRow(context, "Title", "First line\nSecond line", false,
-            SettingsTheme.CARD, onChanged = {})
+            SettingsTheme.NIGHT, onChanged = {})
         val texts = views(row.rowView).filterIsInstance<TextView>().filter { it !== row.switch }.toList()
         assertEquals(listOf("Title", "First line\nSecond line"), texts.map { it.text.toString() })
-        assertTrue(texts.all { it.lineSpacingExtra == SettingsTheme.CARD.dp(context, 3).toFloat() })
+        assertTrue(texts.all { it.lineSpacingExtra == SettingsTheme.NIGHT.dp(context, 3).toFloat() })
         assertEquals("Title", row.switch.contentDescription)
     }
 
-    @Test fun lightCardUsesTheResolvedSemanticPalette() {
-        val theme = SettingsTheme.card(DiPlayPalette.LIGHT)
-        val row = SettingsWidgets.createSwitchRow(context, "Title", "Details", false,
-            theme, onChanged = {})
-        val texts = views(row.rowView).filterIsInstance<TextView>().filter { it !== row.switch }.toList()
-        assertEquals(DiPlayPalette.LIGHT.primaryText, texts[0].currentTextColor)
-        assertEquals(DiPlayPalette.LIGHT.secondaryText, texts[1].currentTextColor)
-        assertEquals(DiPlayPalette.LIGHT.trackOff, row.switch.trackTintList!!.getColorForState(intArrayOf(android.R.attr.state_enabled), 0))
-        assertEquals(
-            DiPlayPalette.LIGHT.accent,
-            row.switch.thumbTintList!!.getColorForState(intArrayOf(android.R.attr.state_enabled, android.R.attr.state_checked), 0),
-        )
-        assertEquals(DiPlayPalette.LIGHT.ripple, theme.ripple)
-        assertEquals(DiPlayPalette.LIGHT.focusRing, theme.focusRing)
-    }
-
-    @Test fun lightOverlayUsesSemanticTextAndControlColors() {
-        val theme = SettingsTheme.overlay(DiPlayPalette.LIGHT)
-        val row = SettingsWidgets.createSwitchRow(
-            context,
-            "Title",
-            "Details",
-            true,
-            theme,
-            onChanged = {},
-        )
-        val label = (row.rowView as ViewGroup).getChildAt(0) as TextView
-
-        assertEquals(DiPlayPalette.LIGHT.overlaySecondaryText, label.currentTextColor)
-        assertEquals(
-            DiPlayPalette.LIGHT.overlayAccent,
-            row.switch.thumbTintList!!.getColorForState(intArrayOf(android.R.attr.state_enabled, android.R.attr.state_checked), 0),
-        )
-        assertEquals(
-            DiPlayPalette.LIGHT.overlayAccentTrack,
-            row.switch.trackTintList!!.getColorForState(intArrayOf(android.R.attr.state_enabled, android.R.attr.state_checked), 0),
-        )
-        assertEquals(
-            DiPlayPalette.LIGHT.overlayTrackOff,
-            row.switch.trackTintList!!.getColorForState(intArrayOf(android.R.attr.state_enabled), 0),
-        )
-    }
-
-    @Test @Config(sdk = [28]) fun android9HotspotChoiceDoesNotExposeUnavailableWifiDirect() {
+    @Test @Config(sdk = [28]) fun android9HotspotChoiceExposesWifiDirectAndHidesExistingWifi() {
+        // API 19 has a legacy Wi-Fi Direct path and no "attach to an existing Wi-Fi" backend.
         val row = ConnectionSettingsSection.createHotspotModeChoice(context, WirelessHotspotMode.MANUAL,
             onSelected = {})
         val options = views(row.container).filterIsInstance<RadioButton>().toList()
-        assertEquals(listOf(WirelessHotspotMode.MANUAL, WirelessHotspotMode.EXISTING_WIFI), options.map { it.tag })
+        assertEquals(listOf(WirelessHotspotMode.MANUAL, WirelessHotspotMode.WIFI_P2P), options.map { it.tag })
         assertEquals(WirelessHotspotMode.MANUAL, options.first { it.isChecked }.tag)
-    }
-
-    @Test fun carHotspotIsTheFirstAndRecommendedHotspotChoice() {
-        val row = ConnectionSettingsSection.createHotspotModeChoice(context, WirelessHotspotMode.WIFI_P2P,
-            onSelected = {})
-        val options = views(row.container).filterIsInstance<RadioButton>().toList()
-        assertEquals(listOf(WirelessHotspotMode.MANUAL, WirelessHotspotMode.WIFI_P2P, WirelessHotspotMode.EXISTING_WIFI),
-            options.map { it.tag })
-        assertEquals("Built-in car hotspot (recommended)", options.first().text.toString())
-        assertEquals(WirelessHotspotMode.WIFI_P2P, options.first { it.isChecked }.tag)
     }
 
     private fun views(view: View): Sequence<View> = sequence {
@@ -162,3 +131,5 @@ class SettingsWidgetsTest {
         if (view is ViewGroup) for (i in 0 until view.childCount) yieldAll(views(view.getChildAt(i)))
     }
 }
+
+

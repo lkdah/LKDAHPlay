@@ -7,13 +7,14 @@ import android.net.wifi.WifiManager
 import android.os.Build
 import android.util.Log
 import com.shilapi.xcertplay.airplay.AirPlayConfig
+import com.shilapi.xcertplay.compat.systemService
 import com.shilapi.xcertplay.airplay.AirPlayIdentity
 import com.shilapi.xcertplay.airplay.AirPlayInfoPlist
-import java.io.BufferedInputStream
-import java.io.ByteArrayOutputStream
+import java.io.BufferedReader
 import java.io.Closeable
 import java.io.IOException
-import java.io.InputStream
+import java.io.InputStreamReader
+import java.net.BindException
 import java.net.Inet4Address
 import java.net.Inet6Address
 import java.net.InetAddress
@@ -30,6 +31,7 @@ import javax.jmdns.JmDNS
 import javax.jmdns.ServiceEvent
 import javax.jmdns.ServiceInfo
 import javax.jmdns.ServiceListener
+import com.shilapi.xcertplay.compat.WorkerThreads
 
 data class CarPlayBonjourEndpoint(
     val serviceName: String,
@@ -171,11 +173,9 @@ class CarPlayBonjour(
             "bonjourAddressMismatch=${addressMismatchCount.get()} connectProbes=${probeCount.get()} " +
             "connectProbe2xx=${successfulProbeCount.get()} lastProbe=${lastProbe.get()} " +
             "mdnsFamilies=$publishedFamilies"
-    // The lock lifts the Wi-Fi chip's multicast filter, which only Android's Wi-Fi service applies. Where
-    // Android has no Wi-Fi service (#294) there is no filter and no lock, and mDNS runs on the chosen interface.
-    private val multicastLock: WifiManager.MulticastLock? = (context.applicationContext ?: context)
-        .getSystemService(WifiManager::class.java)
-        ?.createMulticastLock("carplay-bonjour")?.apply { setReferenceCounted(false) }
+    private val multicastLock = (context.applicationContext ?: context)
+        .systemService(WifiManager::class.java)
+        .createMulticastLock("carplay-bonjour").apply { setReferenceCounted(false) }
 
     private var started = false
     @Volatile
@@ -276,31 +276,38 @@ class CarPlayBonjour(
             if (started) return
             started = true
             try {
-                multicastLock?.acquire()
+                multicastLock.acquire()
                 if (useInterfaceMdns) {
                     requireNotNull(localAdvertisedAddress) {
                         "Interface mDNS requires a local advertised address"
                     }
-                    // A JmDNS instance joins only its address family's multicast group.
-                    val hostName = "carplay-${config.deviceId.replace(":", "")}"
+                    // A JmDNS instance joins only its address family's multicast group, but this ROM's
+                    // libcore gives JmDNS no SO_REUSEADDR on port 5353: whichever family binds first
+                    // owns the multicast socket and the next one throws EADDRINUSE. Publishing a
+                    // second family is therefore best effort and must never fail the bring-up - on
+                    // 2026-10-12 the dual-stack advertisement turned every wireless attempt into
+                    // "wireless bring-up failed" and the car retried forever (docs/_digest/28, 57).
+                    val published = ArrayList<String>(advertisedAddresses.size)
                     for (address in advertisedAddresses) {
-                        // Cache the local name to avoid reverse DNS while preserving the IPv6 scope.
-                        val mdnsAddress = if (address is Inet6Address) {
-                            Inet6Address.getByAddress(hostName, address.address, address.scopeId)
-                        } else {
-                            InetAddress.getByAddress(hostName, address.address)
+                        val family = if (address is Inet4Address) "IPv4" else "IPv6"
+                        val dns = try {
+                            JmDNS.create(address, "carplay-${config.deviceId.replace(":", "")}")
+                        } catch (error: BindException) {
+                            Log.w(TAG, "Bonjour $family multicast socket unavailable: ${error.message}")
+                            continue
                         }
-                        val dns = JmDNS.create(mdnsAddress, hostName)
                         interfaceMdns.add(dns)
                         dns.addServiceListener("$CARPLAY_CONTROL_SERVICE_TYPE.local.", interfaceListener)
                         dns.registerService(ServiceInfo.create(
                             "$AIRPLAY_SERVICE_TYPE.local.", config.deviceName, config.port,
                             0, 0, CarPlayBonjourProtocol.airPlayTxtRecords(config, identity),
                         ))
+                        published.add(family)
                     }
-                    publishedFamilies = advertisedAddresses.joinToString(",") {
-                        if (it is Inet4Address) "IPv4" else "IPv6"
-                    }
+                    // Only a completely unpublished service is a failure: that is the state the
+                    // iPhone cannot discover at all.
+                    check(published.isNotEmpty()) { "No Bonjour address family could be published" }
+                    publishedFamilies = published.joinToString(",")
                 } else {
                     registerAirPlay()
                     registrationRequested = true
@@ -311,7 +318,7 @@ class CarPlayBonjour(
                     )
                     discoveryRequested = true
                 }
-                worker = Thread(::runWorker, WORKER_NAME).apply {
+                worker = WorkerThreads.create(::runWorker, WORKER_NAME).apply {
                     isDaemon = true
                     start()
                 }
@@ -330,7 +337,7 @@ class CarPlayBonjour(
                 interfaceMdns.forEach { dns -> runCatching { dns.close() } }
                 interfaceMdns.clear()
                 publishedFamilies = "none"
-                if (multicastLock?.isHeld == true) multicastLock.release()
+                if (multicastLock.isHeld) multicastLock.release()
                 throw error
             }
         }
@@ -361,7 +368,7 @@ class CarPlayBonjour(
             workerToJoin = worker
             worker = null
             workerToJoin?.interrupt()
-            if (multicastLock?.isHeld == true) multicastLock.release()
+            if (multicastLock.isHeld) multicastLock.release()
         }
         dnsToClose.forEach { dns -> runCatching { dns.close() } }
         workerToJoin?.let(::joinWorker)
@@ -373,9 +380,7 @@ class CarPlayBonjour(
             serviceName = config.deviceName
             serviceType = AIRPLAY_SERVICE_TYPE
             port = config.port
-            CarPlayBonjourProtocol.airPlayTxtRecords(config, identity).forEach { (key, value) ->
-                setAttribute(key, value)
-            }
+            // CS11: API19 has no NsdServiceInfo TXT attributes; wireless discovery is degraded.
             localAdvertisedAddress?.let(::setHost)
         }
         nsdManager.registerService(
@@ -441,10 +446,8 @@ class CarPlayBonjour(
         if (port !in 1..65535) return
         val serviceName = resolved.serviceName ?: service.serviceName ?: return
         val host = address.hostAddress ?: return
-        val bluetoothId = resolved.attributes
-            ?.get("id")
-            ?.let(::decodeTxtValue)
-            ?.takeIf { it.isNotBlank() }
+        // CS11: API19 has no NsdServiceInfo TXT attributes.
+        val bluetoothId: String? = null
         val endpoint = CarPlayBonjourEndpoint(
             serviceName = serviceName,
             host = host,
@@ -510,11 +513,7 @@ class CarPlayBonjour(
 
     @Suppress("DEPRECATION")
     private fun preferredAddress(serviceInfo: NsdServiceInfo): InetAddress? {
-        val addresses = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            serviceInfo.hostAddresses.orEmpty()
-        } else {
-            listOfNotNull(serviceInfo.host)
-        }
+        val addresses = listOfNotNull(serviceInfo.host)
         return addresses.firstOrNull { it is Inet6Address && it.isLinkLocalAddress }
             ?.let(::applyLocalScope)
             ?: addresses.firstOrNull { it is Inet4Address }
@@ -593,7 +592,10 @@ class CarPlayBonjour(
             output.flush()
             stage = CarPlayBonjourEvent.ProbeProgress.Stage.REQUEST_SENT
             emit(CarPlayBonjourEvent.ProbeProgress(CarPlayBonjourEvent.ProbeProgress.Stage.REQUEST_SENT, attempt, address is Inet6Address))
-            return readStatusLine(socket.getInputStream())
+            val reader = BufferedReader(
+                InputStreamReader(socket.getInputStream(), StandardCharsets.US_ASCII),
+            )
+            return reader.readLine()
                 ?: throw IOException("AirPlay control probe returned no status line")
         } catch (error: IOException) {
             if (!closed) emit(CarPlayBonjourEvent.ProbeFailed(stage, attempt, error))
@@ -604,20 +606,6 @@ class CarPlayBonjour(
             }
             runCatching { socket.close() }
         }
-    }
-
-    /** Reads up to the first newline. Fails when the host sends more than [MAX_STATUS_LINE_BYTES] without one. */
-    private fun readStatusLine(input: InputStream): String? {
-        val line = ByteArrayOutputStream()
-        val buffered = BufferedInputStream(input)
-        while (true) {
-            val next = buffered.read()
-            if (next < 0) return if (line.size() == 0) null else line.toString(StandardCharsets.US_ASCII.name())
-            if (next == '\n'.code) break
-            if (line.size() >= MAX_STATUS_LINE_BYTES) throw IOException("AirPlay control probe status line over $MAX_STATUS_LINE_BYTES bytes")
-            line.write(next)
-        }
-        return line.toString(StandardCharsets.US_ASCII.name()).removeSuffix("\r")
     }
 
     private fun sourceAddressFor(target: InetAddress): InetAddress? =
@@ -650,9 +638,6 @@ class CarPlayBonjour(
         }
     }
 
-    private fun decodeTxtValue(value: ByteArray): String =
-        String(value, StandardCharsets.UTF_8).trimEnd('\u0000')
-
     private fun joinWorker(worker: Thread) {
         if (worker === Thread.currentThread()) return
         try {
@@ -675,7 +660,6 @@ class CarPlayBonjour(
         const val PROBE_RETRY_DELAY_MILLIS = 1_500L
         const val CONNECT_TIMEOUT_MILLIS = 3_000
         const val READ_TIMEOUT_MILLIS = 3_000
-        const val MAX_STATUS_LINE_BYTES = 8 * 1024
         const val JOIN_TIMEOUT_MILLIS = 2_000L
         const val FAILURE_NONE = -1
     }

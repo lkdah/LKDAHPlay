@@ -25,7 +25,7 @@ object AirPlayHid {
     const val MEDIA_HID_UID = 0x2a2a2a2c
     const val TELEPHONY_HID_UID = 0x2a2a2a2d
 
-    internal const val TOUCH_CONTACTS = 2
+    private const val TOUCH_CONTACTS = 2
     private const val BYTES_PER_FINGER = 6
 
     fun touchHidDevice(xMax: Int, yMax: Int, displayUuid: String): Map<String, Any?> =
@@ -34,27 +34,47 @@ object AirPlayHid {
     fun knobHidDevice(displayUuid: String): Map<String, Any?> =
         hidDeviceEntry(KNOB_HID_UID, "xcertplay Knob", knobDescriptor, displayUuid)
 
-    /** [seekKeys] adds Fast Forward and Rewind (see [AirPlayConfig.mediaSeekKeys]); off, the descriptor is unchanged. */
-    fun mediaHidDevice(displayUuid: String, seekKeys: Boolean = false): Map<String, Any?> =
-        hidDeviceEntry(MEDIA_HID_UID, "xcertplay Media",
-            if (seekKeys) mediaDescriptorWithSeekKeys else mediaDescriptor, displayUuid)
+    fun mediaHidDevice(displayUuid: String): Map<String, Any?> =
+        hidDeviceEntry(MEDIA_HID_UID, "xcertplay Media", mediaDescriptor, displayUuid)
 
     fun telephonyHidDevice(displayUuid: String): Map<String, Any?> =
         hidDeviceEntry(TELEPHONY_HID_UID, "xcertplay Telephony", telephonyDescriptor, displayUuid)
 
-    /** Each contact goes in the slot named by its id; a slot with none is reported up. */
     fun touchReport(contacts: List<AirPlayContact>): ByteArray {
         val report = ByteArray(BYTES_PER_FINGER * TOUCH_CONTACTS)
         for (slot in 0 until TOUCH_CONTACTS) {
             val offset = slot * BYTES_PER_FINGER
             report[offset] = slot.toByte()
-            val contact = contacts.firstOrNull { it.id == slot } ?: continue
+            val contact = contacts.getOrNull(slot) ?: continue
             report[offset + 1] = if (contact.down) 0x01 else 0x00
             writeU16Le(report, offset + 2, Math.round(contact.x.coerceAtLeast(0.0)).toInt())
             writeU16Le(report, offset + 4, Math.round(contact.y.coerceAtLeast(0.0)).toInt())
         }
         return report
     }
+
+    /**
+     * The same report with the normalized contacts scaled to a display, so a drag does not have to
+     * build a scaled copy of its contact list for every finger move (docs/_digest/51 §12): the car
+     * sends 60-120 touch states per second, and `contacts.map { it.copy(x = x * width, ...) }`
+     * allocated a list plus one object per finger on every one of them.
+     */
+    fun touchReport(contacts: List<AirPlayContact>, widthPixels: Int, heightPixels: Int): ByteArray {
+        val report = ByteArray(BYTES_PER_FINGER * TOUCH_CONTACTS)
+        for (slot in 0 until TOUCH_CONTACTS) {
+            val offset = slot * BYTES_PER_FINGER
+            report[offset] = slot.toByte()
+            val contact = contacts.getOrNull(slot) ?: continue
+            report[offset + 1] = if (contact.down) 0x01 else 0x00
+            writeU16Le(report, offset + 2, scaledAxis(contact.x, widthPixels))
+            writeU16Le(report, offset + 4, scaledAxis(contact.y, heightPixels))
+        }
+        return report
+    }
+
+    /** One normalized axis to a pixel coordinate the way the pre-scaling call site did it. */
+    private fun scaledAxis(value: Double, pixels: Int): Int =
+        Math.round((value * pixels).coerceAtLeast(0.0)).toInt()
 
     fun knobReport(state: AirPlayKnobState): ByteArray {
         val report = ByteArray(4)
@@ -116,20 +136,11 @@ object AirPlayHid {
         0x09, 0x38, 0x15, 0x81, 0x25, 0x7f, 0x75, 0x08, 0x95, 0x01, 0x81, 0x06, 0xc0,
     )
 
-    private val mediaDescriptor = mediaDescriptor(seekKeys = false)
-    private val mediaDescriptorWithSeekKeys = mediaDescriptor(seekKeys = true)
-
-    /**
-     * One byte, an index into the usage list: none, Play, Pause, Play/Pause, Scan Next, Scan Previous, 0x29E.
-     * [seekKeys] appends Fast Forward (0xB3) and Rewind (0xB4) as indices 7 and 8 and raises the logical
-     * maximum to match; indices 0 to 6 keep their usages.
-     */
-    private fun mediaDescriptor(seekKeys: Boolean) = descriptor(
+    private val mediaDescriptor = descriptor(
         0x05, 0x0c, 0x09, 0x01, 0xa1, 0x01,
-        0x15, 0x00, 0x25, if (seekKeys) 0x08 else 0x06, 0x05, 0x0c,
+        0x15, 0x00, 0x25, 0x06, 0x05, 0x0c,
         0x0a, 0x00, 0x00, 0x0a, 0xb0, 0x00, 0x0a, 0xb1, 0x00, 0x0a, 0xcd, 0x00,
         0x0a, 0xb5, 0x00, 0x0a, 0xb6, 0x00, 0x0a, 0x9e, 0x02,
-        *(if (seekKeys) intArrayOf(0x0a, 0xb3, 0x00, 0x0a, 0xb4, 0x00) else IntArray(0)),
         0x75, 0x08, 0x95, 0x01, 0x81, 0x00, 0xc0,
     )
 

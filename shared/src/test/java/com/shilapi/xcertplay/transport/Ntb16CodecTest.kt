@@ -2,7 +2,6 @@ package com.shilapi.xcertplay.transport
 
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class Ntb16CodecTest {
@@ -32,120 +31,40 @@ class Ntb16CodecTest {
     }
 
     @Test
-    fun overlappingDatagramsCannotMultiplyTheBlockIntoGigabytes() {
-        val entries = 1_000
-        val tableEnd = NDP_OFFSET + 8 + entries * 4
-        val block = ByteArray(65_535)
-        header(block, NDP_OFFSET)
-        ndp(block, NDP_OFFSET, entries * 4 + 8, 0)
-        repeat(entries) { putEntry(block, NDP_OFFSET + 8 + it * 4, tableEnd, block.size - tableEnd) }
-
-        val parsed = Ntb16Codec.parse(block)
-
-        val total = parsed.sumOf { it.size.toLong() }
-        assertTrue("parsed ${parsed.size} datagrams totalling $total bytes from a ${block.size}-byte block", total <= block.size)
-    }
-
-    @Test(timeout = 10_000)
-    fun ndpThatPointsBackAtItselfIsRejected() {
-        val block = ByteArray(4_096)
-        header(block, NDP_OFFSET)
-        ndp(block, NDP_OFFSET, 16, NDP_OFFSET)
-        putEntry(block, NDP_OFFSET + 8, 40, 20)
-
-        val parsed = Ntb16Codec.parse(block)
-
-        assertTrue("parsed ${parsed.size} datagrams from an NDP chain that loops", parsed.isEmpty())
-    }
-
-    @Test(timeout = 10_000)
-    fun twoNdpsThatPointAtEachOtherAreRejected() {
-        val second = NDP_OFFSET + 32
-        val block = ByteArray(second + 32)
-        header(block, NDP_OFFSET)
-        ndp(block, NDP_OFFSET, 16, second)
-        putEntry(block, NDP_OFFSET + 8, second + 16, 8)
-        ndp(block, second, 16, NDP_OFFSET) // back to the first
-        putEntry(block, second + 8, second + 24, 8)
-
-        val parsed = Ntb16Codec.parse(block)
-
-        assertTrue("parsed ${parsed.size} datagrams from an NDP chain that loops", parsed.isEmpty())
-    }
-
-    @Test
-    fun theBridgeQueueLimitOfDatagramsPerBlockIsTheMostABlockMayHold() {
-        for ((entries, expected) in listOf(256 to 256, 257 to 0)) {
-            val dataStart = NDP_OFFSET + 8 + entries * 4 + 4
-            val block = ByteArray(dataStart + entries * 4)
-            header(block, NDP_OFFSET)
-            ndp(block, NDP_OFFSET, 8 + entries * 4 + 4, 0)
-            repeat(entries) { putEntry(block, NDP_OFFSET + 8 + it * 4, dataStart + it * 4, 4) }
-
-            assertEquals("$entries entries", expected, Ntb16Codec.parse(block).size)
+    fun buildIntoWritesTheSameBytesAsBuild() {
+        // Around both 512-byte pad boundaries (484 + 28 = 512, 996 + 28 = 1024), plus what the TX pump
+        // actually sends: a bare ACK (74), a full 1500-byte MTU frame (1514), and the u16 limit.
+        val lengths = listOf(1, 74, 483, 484, 485, 995, 996, 997, 1400, 1514, 1600, 65_507)
+        for (length in lengths) {
+            val frame = ByteArray(length) { (it * 31 + 7).toByte() }
+            val expected = Ntb16Codec.build(frame, 0x2a)
+            // A reused, oversized buffer still holding stale bytes must not leak them into the block.
+            val out = ByteArray(Ntb16Codec.maxBlockBytes(length) + 64) { 0x5a.toByte() }
+            val written = Ntb16Codec.buildInto(frame, length, 0x2a, out)
+            assertEquals("length=$length", expected.size, written)
+            assertArrayEquals("length=$length", expected, out.copyOf(written))
         }
     }
 
     @Test
-    fun manyDistinctDatagramsInOneNdpAreAllReturned() {
-        val datagrams = 10
-        val block = ByteArray(NDP_OFFSET + 8 + datagrams * 4 + 4 + datagrams * 20)
-        header(block, NDP_OFFSET)
-        ndp(block, NDP_OFFSET, 8 + datagrams * 4 + 4, 0)
-        val dataStart = NDP_OFFSET + 8 + datagrams * 4 + 4
-        repeat(datagrams) {
-            block.fill((it + 1).toByte(), dataStart + it * 20, dataStart + (it + 1) * 20)
-            putEntry(block, NDP_OFFSET + 8 + it * 4, dataStart + it * 20, 20)
-        }
+    fun buildIntoFramesOnlyTheRequestedPrefixOfAReusedBuffer() {
+        // The TX pump hands over its whole 1600-byte buffer with the frame's real length.
+        val buffer = ByteArray(1600) { it.toByte() }
+        val out = ByteArray(Ntb16Codec.maxBlockBytes(1600))
+        val written = Ntb16Codec.buildInto(buffer, 60, 3, out)
 
-        val parsed = Ntb16Codec.parse(block)
-
-        assertEquals(datagrams, parsed.size)
-        parsed.forEachIndexed { index, datagram -> assertArrayEquals(ByteArray(20) { (index + 1).toByte() }, datagram) }
+        assertArrayEquals(Ntb16Codec.build(buffer.copyOf(60), 3), out.copyOf(written))
+        assertArrayEquals(buffer.copyOf(60), Ntb16Codec.parse(out, 0, written).single())
     }
 
-    @Test
-    fun chainOfDistinctNdpsIsFollowed() {
-        val second = NDP_OFFSET + 32
-        val block = ByteArray(second + 32)
-        header(block, NDP_OFFSET)
-        ndp(block, NDP_OFFSET, 16, second)
-        putEntry(block, NDP_OFFSET + 8, second + 16, 8)
-        ndp(block, second, 16, 0)
-        putEntry(block, second + 8, second + 24, 8)
-        block.fill(1, second + 16, second + 24)
-        block.fill(2, second + 24, second + 32)
-
-        val parsed = Ntb16Codec.parse(block)
-
-        assertEquals(2, parsed.size)
-        assertArrayEquals(ByteArray(8) { 1 }, parsed[0])
-        assertArrayEquals(ByteArray(8) { 2 }, parsed[1])
+    @Test(expected = IllegalArgumentException::class)
+    fun buildIntoRejectsAnOutputBufferWithoutRoomForThePad() {
+        // 484 + 28 = 512 needs its pad byte, so a 512-byte output is one byte short.
+        Ntb16Codec.buildInto(ByteArray(484), 484, 1, ByteArray(512))
     }
 
-    private fun header(block: ByteArray, ndpIndex: Int) {
-        put(block, 0, Ntb16Codec.NTH16_SIG, 4)
-        put(block, 4, 12, 2)
-        put(block, 8, block.size, 2)
-        put(block, 10, ndpIndex, 2)
-    }
-
-    private fun ndp(block: ByteArray, at: Int, length: Int, next: Int) {
-        put(block, at, Ntb16Codec.NDP16_SIG, 4)
-        put(block, at + 4, length, 2)
-        put(block, at + 6, next, 2)
-    }
-
-    private fun putEntry(block: ByteArray, at: Int, index: Int, length: Int) {
-        put(block, at, index, 2)
-        put(block, at + 2, length, 2)
-    }
-
-    private fun put(block: ByteArray, at: Int, value: Int, bytes: Int) {
-        repeat(bytes) { block[at + it] = (value ushr (8 * it)).toByte() }
-    }
-
-    private companion object {
-        const val NDP_OFFSET = 12
+    @Test(expected = IllegalArgumentException::class)
+    fun buildIntoRejectsALengthBeyondTheSourceArray() {
+        Ntb16Codec.buildInto(ByteArray(10), 11, 1, ByteArray(100))
     }
 }

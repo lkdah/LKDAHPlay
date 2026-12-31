@@ -1,30 +1,82 @@
 package com.shilapi.xcertplay.media
 
-import org.junit.Assert.*
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Test
 
+/**
+ * The overlay's arithmetic, ported from EasyPlay 10-80's `LegacyLiveVideoMeter` (docs/_digest/94).
+ *
+ * The meter has no Android dependency, so the rates are asserted on the host instead of by watching the
+ * corner of a head unit.
+ */
 class LiveVideoMeterTest {
-    private val second = 1_000_000_000L
-
-    @Test fun ratesComeFromTheDifferenceBetweenTwoSamples() {
+    @Test
+    fun theFirstSampleOnlyEstablishesABaseline() {
         val meter = LiveVideoMeter()
-        assertNull("the first sample is the baseline", meter.update(LiveVideoCounters(100, 90, 900_000_000, 90), 10 * second))
-        val reading = meter.update(LiveVideoCounters(130, 119, 1_190_000_000, 119), 10 * second + second / 2)
-        assertEquals(LiveVideoReading(shownFps = 58, receivedFps = 60, decodeMillis = 10), reading)
+        assertNull(meter.update(LiveVideoCounters(received = 100, rendered = 90), 1_000_000_000L))
     }
 
-    @Test fun anIntervalWithoutShownFramesHasNoDecodeTime() {
+    @Test
+    fun ratesAreDeltasOverTheElapsedSecond() {
         val meter = LiveVideoMeter()
-        meter.update(LiveVideoCounters(10, 10, 100_000_000, 10), second)
-        assertEquals(LiveVideoReading(0, 0, -1), meter.update(LiveVideoCounters(10, 10, 100_000_000, 10), 2 * second))
+        meter.update(LiveVideoCounters(received = 100, rendered = 90), 1_000_000_000L)
+        val reading = meter.update(LiveVideoCounters(received = 131, rendered = 120), 2_000_000_000L)
+        assertEquals(30, reading?.shownFps)
+        assertEquals(31, reading?.receivedFps)
+        // 丢包率也按同一窗口的原始增量算：31 帧里 30 帧上屏 -> 1/31 = 3%。
+        assertEquals(3, reading?.lostPercent)
     }
 
-    @Test fun aNewDecoderOrNoDecoderRestartsTheBaseline() {
+    @Test
+    fun aLongerWindowIsNormalisedToPerSecond() {
         val meter = LiveVideoMeter()
-        meter.update(LiveVideoCounters(500, 500, 0, 0), second)
-        assertNull("totals went backwards", meter.update(LiveVideoCounters(5, 5, 0, 0), 2 * second))
-        assertNotNull(meter.update(LiveVideoCounters(35, 35, 0, 0), 3 * second))
-        assertNull(meter.update(null, 4 * second))
-        assertNull(meter.update(LiveVideoCounters(40, 40, 0, 0), 5 * second))
+        meter.update(LiveVideoCounters(received = 0, rendered = 0), 0L)
+        val reading = meter.update(LiveVideoCounters(received = 120, rendered = 60), 2_000_000_000L)
+        assertEquals(30, reading?.shownFps)
+        assertEquals(60, reading?.receivedFps)
+        assertEquals(50, reading?.lostPercent)
+    }
+
+    @Test
+    fun aWindowWithoutArrivalsShowsNoLoss() {
+        val meter = LiveVideoMeter()
+        meter.update(LiveVideoCounters(received = 100, rendered = 90), 0L)
+        // 静态画面：手机一帧都不发，分母为 0，按 0% 显示而不是除零或 100%。
+        val reading = meter.update(LiveVideoCounters(received = 100, rendered = 90), 1_000_000_000L)
+        assertEquals(0, reading?.shownFps)
+        assertEquals(0, reading?.receivedFps)
+        assertEquals(0, reading?.lostPercent)
+    }
+
+    @Test
+    fun lossNeverGoesNegativeWhenARenderedFrameLagsIn() {
+        val meter = LiveVideoMeter()
+        meter.update(LiveVideoCounters(received = 100, rendered = 90), 0L)
+        // 解码器在窗口末尾吐出上一窗口的帧：输出比接收多时按 0% 而不是负数。
+        val reading = meter.update(LiveVideoCounters(received = 110, rendered = 105), 1_000_000_000L)
+        assertEquals(0, reading?.lostPercent)
+    }
+
+    @Test
+    fun countersGoingBackwardsMeanTheSessionRestarted() {
+        val meter = LiveVideoMeter()
+        meter.update(LiveVideoCounters(received = 500, rendered = 400), 1_000_000_000L)
+        assertNull(meter.update(LiveVideoCounters(received = 10, rendered = 5), 2_000_000_000L))
+    }
+
+    @Test
+    fun resetDropsTheBaseline() {
+        val meter = LiveVideoMeter()
+        meter.update(LiveVideoCounters(received = 100, rendered = 90), 1_000_000_000L)
+        meter.reset()
+        assertNull(meter.update(LiveVideoCounters(received = 130, rendered = 120), 2_000_000_000L))
+    }
+
+    @Test
+    fun aNullSampleDoesNotProduceAReading() {
+        val meter = LiveVideoMeter()
+        meter.update(LiveVideoCounters(received = 0, rendered = 0), 0L)
+        assertNull(meter.update(null, 1_000_000_000L))
     }
 }

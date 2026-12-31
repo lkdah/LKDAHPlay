@@ -2,7 +2,6 @@ package com.shilapi.xcertplay.airplay
 
 import com.shilapi.xcertplay.media.OpusEncoderSupport
 import com.shilapi.xcertplay.media.SoftwareOpusEncoder
-import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -10,75 +9,50 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class AirPlayInfoPlistTest {
-    private val appearanceKeys =
-        listOf("uiAppearanceMode", "uiAppearanceSetting", "mapAppearanceMode", "mapAppearanceSetting")
-
-    private fun twoDisplayConfig() = AirPlayConfig(
-        deviceName = "test", deviceId = "02:00:00:00:00:02", btMac = "02:00:00:00:00:02",
-        sourceVersion = "366.0",
-        main = AirPlayDisplayConfig(widthPixels = 1280, heightPixels = 720),
-        cluster = AirPlayDisplayConfig(widthPixels = 960, heightPixels = 360),
-    )
-
-    /** What every release since 0.2.16 puts in /info for one display of [twoDisplayConfig], in wire order. */
-    private fun displaySince0216(uuid: String, type: Int, width: Int, height: Int, heightPhysical: Int) = linkedMapOf<String, Any?>(
-        "uuid" to uuid,
-        "type" to type,
-        "maxFPS" to 60,
-        "widthPixels" to width,
-        "heightPixels" to height,
-        "widthPhysical" to 200,
-        "heightPhysical" to heightPhysical,
-        "features" to 10,
-        "primaryInputDevice" to 1,
-        "uiAppearanceMode" to 0,
-        "uiAppearanceSetting" to 0,
-        "mapAppearanceMode" to 0,
-        "mapAppearanceSetting" to 0,
-        "viewAreas" to listOf(
-            linkedMapOf<String, Any?>(
-                "widthPixels" to width,
-                "heightPixels" to height,
-                "originXPixels" to 0,
-                "originYPixels" to 0,
-                "safeArea" to linkedMapOf<String, Any?>(
-                    "widthPixels" to width,
-                    "heightPixels" to height,
-                    "originXPixels" to 0,
-                    "originYPixels" to 0,
-                    "drawUIOutsideSafeArea" to true,
-                ),
-            ),
-        ),
-        "initialViewArea" to 0,
-    )
-
-    /** The setting must not change a byte for a driver who never touches it (#346, #1159). */
+    /**
+     * The media entry is what iOS uses for music, and the two links get different formats from it: a
+     * wired session ran 134.9 pkt/s / 1565 kbps of LPCM while a wireless one ran 47.8 pkt/s / 252 kbps
+     * of AAC-LC (docs/_digest/51). The override swaps exactly that entry plus the buffered stream, so
+     * one ignition window can prove or reject the attribution without touching the microphone,
+     * telephony or speech-recognition formats (removing those made iOS build no audio stream at all).
+     */
     @Test
-    fun byDefaultTheInfoReplyIsByteForByteTheOneSentSince0216() {
-        val info = AirPlayInfoPlist.build(twoDisplayConfig())
-        val since0216 = LinkedHashMap(info)
-        since0216["displays"] = listOf(
-            displaySince0216(AirPlayInfoPlist.MAIN_UUID, 110, 1280, 720, 113),
-            displaySince0216(AirPlayInfoPlist.ALT_UUID, 111, 960, 360, 75),
+    fun theAudioFormatOverrideMovesOnlyTheMediaEntry() {
+        val config = AirPlayConfig(
+            deviceName = "test", deviceId = "02:00:00:00:00:02", btMac = "02:00:00:00:00:02",
+            sourceVersion = "366.0", main = AirPlayDisplayConfig(widthPixels = 1280, heightPixels = 720),
+            microphone = true, mainBufferedAudio = true,
         )
-        assertArrayEquals(BplistCodec.encode(since0216), BplistCodec.encode(info))
-    }
+        fun entries(info: Map<String, Any?>): List<Map<*, *>> =
+            (info["audioFormats"] as List<*>).map { it as Map<*, *> }
 
-    @Test
-    fun turnedOffNoDisplayDeclaresAppearanceAndNothingElseChanges() {
-        val on = AirPlayInfoPlist.build(twoDisplayConfig())
-        val off = AirPlayInfoPlist.build(twoDisplayConfig().copy(declareAutomaticAppearance = false))
-        val displays = off["displays"] as List<*>
-        assertEquals(2, displays.size)
-        for (display in displays) {
-            for (key in appearanceKeys) assertFalse(key, (display as Map<*, *>).containsKey(key))
+        fun media(override: AudioFormatOverride): Map<*, *> =
+            entries(AirPlayInfoPlist.build(config, override)).single {
+                it["type"] == 100 && it["audioType"] == "media"
+            }
+
+        // Shipped: the media entry offers PCM, and AAC rides on type 102 (plus 103 when buffered).
+        val shipped = entries(AirPlayInfoPlist.build(config, AudioFormatOverride.AUTO))
+        assertEquals(0x8000 or 0xc000 or 0x3fc, media(AudioFormatOverride.AUTO)["audioOutputFormats"])
+        assertTrue(shipped.any { it["type"] == 102 && it["audioType"] == "media" })
+        assertTrue(shipped.any { it["type"] == 103 && it["audioType"] == "media" })
+
+        // Forcing AAC: the media entry becomes AAC-LC, and the other music streams stay.
+        val forcedAac = entries(AirPlayInfoPlist.build(config, AudioFormatOverride.NO_PCM))
+        assertEquals(0x800000, media(AudioFormatOverride.NO_PCM)["audioOutputFormats"])
+        assertTrue(forcedAac.any { it["type"] == 102 && it["audioType"] == "media" })
+
+        // Forcing PCM: no AAC music stream is advertised at all, so a wireless session must use PCM.
+        val forcedPcm = entries(AirPlayInfoPlist.build(config, AudioFormatOverride.NO_AAC))
+        assertEquals(0x8000 or 0xc000 or 0x3fc, media(AudioFormatOverride.NO_AAC)["audioOutputFormats"])
+        assertFalse(forcedPcm.any { it["type"] == 102 })
+        assertFalse(forcedPcm.any { it["type"] == 103 })
+
+        // Everything the microphone depends on is identical in all three modes.
+        for (override in AudioFormatOverride.values()) {
+            val telephony = entries(AirPlayInfoPlist.build(config, override)).single { it["audioType"] == "telephony" }
+            assertEquals(0x70004154, telephony["audioInputFormats"])
         }
-        val onWithoutAppearance = LinkedHashMap(on)
-        onWithoutAppearance["displays"] = (on["displays"] as List<*>).map { display ->
-            (display as Map<*, *>).filterKeys { it !in appearanceKeys }
-        }
-        assertArrayEquals(BplistCodec.encode(onWithoutAppearance), BplistCodec.encode(off))
     }
 
     @Test
@@ -97,7 +71,6 @@ class AirPlayInfoPlistTest {
         val view = (display["viewAreas"] as List<*>).single() as Map<*, *>
         val safe = view["safeArea"] as Map<*, *>
         assertEquals(0, display["initialViewArea"])
-        assertFalse(display.containsKey("cornerMasks"))
         assertEquals(1280, view["widthPixels"])
         assertEquals(720, view["heightPixels"])
         assertEquals(0, view["originXPixels"])
@@ -107,20 +80,6 @@ class AirPlayInfoPlistTest {
         assertEquals(1280, safe["widthPixels"])
         assertEquals(720, safe["heightPixels"])
         assertEquals(true, safe["drawUIOutsideSafeArea"])
-    }
-
-    @Test
-    fun hevcCapabilityIsAdvertisedOnlyWhenEnabled() {
-        val base = AirPlayConfig(
-            deviceName = "test",
-            deviceId = "02:00:00:00:00:02",
-            btMac = "02:00:00:00:00:02",
-            sourceVersion = "366.0",
-            main = AirPlayDisplayConfig(widthPixels = 1280, heightPixels = 720),
-        )
-
-        assertFalse(AirPlayInfoPlist.build(base).containsKey("hevcInfo"))
-        assertTrue(AirPlayInfoPlist.build(base.copy(hevc = true)).containsKey("hevcInfo"))
     }
 
     @Test
@@ -297,13 +256,49 @@ class AirPlayInfoPlistTest {
                 .map { it as Map<*, *> }
                 .single { it["audioType"] == "speechRecognition" }["audioInputFormats"],
         )
-        // Output is untouched: the Opus decoder exists from API 21, only the encoder is missing.
+        // CS11: the output side is deliberately untouched. The CS11 has an Opus decoder
+        // (libdiplay_opus.so) and, more importantly, iOS 27 built no audio stream at all when Opus
+        // was missing from audioOutputFormats here (docs 27/39). Only the input side may be gated.
         assertEquals(
             telephony(AirPlayInfoPlist.build(base.copy(microphone = true)))["audioOutputFormats"],
             telephony(withoutOpus)["audioOutputFormats"],
         )
-        assertFalse(telephony(AirPlayInfoPlist.build(base.copy(microphoneOpus = false)))
-            .containsKey("audioInputFormats"))
+        assertEquals(
+            telephony(AirPlayInfoPlist.build(base.copy(microphone = true)))["audioOutputFormats"],
+            telephony(AirPlayInfoPlist.build(base.copy(microphoneOpus = false)))["audioOutputFormats"],
+        )
+        assertFalse(
+            telephony(AirPlayInfoPlist.build(base.copy(microphoneOpus = false)))
+                .containsKey("audioInputFormats"),
+        )
+    }
+
+    @Test
+    fun clearingTheOutputOpusFlagRemovesOpusFromEveryEntry() {
+        // `debug.diplay.opus=off`: legacy-build parity, whose /info advertises no Opus anywhere
+        // (easyplay v74 logged "opus=false"). Used to test whether our Opus advertisement is what
+        // silences a third-party voice recording over wired CarPlay (docs/_digest/28, 2026-10-12).
+        val config = AirPlayConfig(
+            deviceName = "test", deviceId = "02:00:00:00:00:02", btMac = "02:00:00:00:00:02",
+            sourceVersion = "366.0", main = AirPlayDisplayConfig(widthPixels = 1280, heightPixels = 720),
+            microphone = true,
+            microphoneOpus = true,
+            opusOutput = false,
+        )
+        val formats = (AirPlayInfoPlist.build(config)["audioFormats"] as List<*>)
+            .map { it as Map<*, *> }
+        for (format in formats) {
+            assertEquals(
+                "output Opus bit in ${format["type"]}/${format["audioType"]}",
+                0,
+                (format["audioOutputFormats"] as Int) and 0x70000000,
+            )
+            val input = format["audioInputFormats"] as? Int ?: continue
+            assertEquals("input Opus bit in ${format["type"]}/${format["audioType"]}", 0, input and 0x70000000)
+        }
+        // The microphone entries keep their PCM mono formats, so calls and Siri still record.
+        val telephony = formats.single { it["type"] == 100 && it["audioType"] == "telephony" }
+        assertEquals(0x4154, telephony["audioInputFormats"])
     }
 
     @Test
@@ -425,125 +420,5 @@ class AirPlayInfoPlistTest {
             assertEquals(split.originX, splitSafe["originXPixels"])
             assertEquals(split.originY, splitSafe["originYPixels"])
         }
-    }
-
-    @Test
-    fun cornerMasksIsAdvertisedWhenConfigured() {
-        fun displayWithMasks(enabled: Boolean?): Map<*, *> {
-            val info = AirPlayInfoPlist.build(
-                AirPlayConfig(
-                    deviceName = "test",
-                    deviceId = "02:00:00:00:00:02",
-                    btMac = "02:00:00:00:00:02",
-                    sourceVersion = "366.0",
-                    main = AirPlayDisplayConfig(widthPixels = 1280, heightPixels = 720, mainDisplayCornerMasks = enabled),
-                    cluster = AirPlayDisplayConfig(widthPixels = 960, heightPixels = 360, mainDisplayCornerMasks = true),
-                ),
-            )
-            val displays = (info["displays"] as List<*>).map { it as Map<*, *> }
-            val mainDisplay = displays.single { it["uuid"] == AirPlayInfoPlist.MAIN_UUID }
-            val clusterDisplay = displays.single { it["uuid"] == AirPlayInfoPlist.ALT_UUID }
-            assertFalse(clusterDisplay.containsKey("cornerMasks"))
-            return mainDisplay
-        }
-
-        assertEquals(true, displayWithMasks(true)["cornerMasks"])
-        assertEquals(false, displayWithMasks(false)["cornerMasks"])
-        assertFalse(displayWithMasks(null).containsKey("cornerMasks"))
-    }
-
-    @Test
-    fun mainDisplayDisableSafeAreaOmitsSafeAreaFromViewAreasWhileKeepingClusterIntact() {
-        val config = AirPlayConfig(
-            deviceName = "test",
-            deviceId = "02:00:00:00:00:02",
-            btMac = "02:00:00:00:00:02",
-            sourceVersion = "366.0",
-            main = AirPlayDisplayConfig(widthPixels = 1280, heightPixels = 720, mainDisplayCornerMasks = true),
-            cluster = AirPlayDisplayConfig(widthPixels = 960, heightPixels = 360, mainDisplayDisableSafeArea = true),
-        )
-        val info = AirPlayInfoPlist.build(config)
-        val displays = (info["displays"] as List<*>).map { it as Map<*, *> }
-        val mainDisplay = displays.single { it["uuid"] == AirPlayInfoPlist.MAIN_UUID }
-        val clusterDisplay = displays.single { it["uuid"] == AirPlayInfoPlist.ALT_UUID }
-
-        val mainView = (mainDisplay["viewAreas"] as List<*>).single() as Map<*, *>
-        assertFalse(mainView.containsKey("safeArea"))
-
-        // AltScreen (cluster) must keep its safeArea even if mainDisplayDisableSafeArea was passed
-        val clusterView = (clusterDisplay["viewAreas"] as List<*>).single() as Map<*, *>
-        assertTrue(clusterView.containsKey("safeArea"))
-    }
-
-    @Test
-    fun speechWithout8And16KhzLeavesHigherRatesAndOtherStreams() {
-        val base = AirPlayConfig(
-            deviceName = "test",
-            deviceId = "02:00:00:00:00:02",
-            btMac = "02:00:00:00:00:02",
-            sourceVersion = "366.0",
-            main = AirPlayDisplayConfig(widthPixels = 1280, heightPixels = 720),
-        )
-        fun outputs(config: AirPlayConfig, type: Int, audioType: String): Int =
-            (AirPlayInfoPlist.build(config)["audioFormats"] as List<*>).map { it as Map<*, *> }
-                .single { it["type"] == type && it["audioType"] == audioType }["audioOutputFormats"] as Int
-        val on = base.copy(speechWithout8And16Khz = true)
-        // #148, #341: over USB the iPhone picked 0x8, PCM 8 kHz stereo, for navigation prompts.
-        for ((type, audioType) in listOf(100 to "default", 100 to "alert", 101 to "default")) {
-            assertEquals(0x3c, outputs(base, type, audioType) and 0x3c)
-            assertEquals(0, outputs(on, type, audioType) and 0x3c)
-            assertEquals(outputs(base, type, audioType) and 0x3c.inv(), outputs(on, type, audioType))
-        }
-        assertEquals(outputs(base, 100, "telephony"), outputs(on, 100, "telephony"))
-        assertEquals(outputs(base, 100, "media"), outputs(on, 100, "media"))
-    }
-
-    @Test
-    fun callAtCallRateOffersTelephonyOnlyAsPcmAtTheVocoderRates() {
-        val base = AirPlayConfig(
-            deviceName = "test",
-            deviceId = "02:00:00:00:00:02",
-            btMac = "02:00:00:00:00:02",
-            sourceVersion = "366.0",
-            main = AirPlayDisplayConfig(widthPixels = 1280, heightPixels = 720),
-            microphone = true,
-        )
-        fun format(config: AirPlayConfig, audioType: String) =
-            (AirPlayInfoPlist.build(config)["audioFormats"] as List<*>).map { it as Map<*, *> }
-                .single { it["type"] == 100 && it["audioType"] == audioType }
-        val on = base.copy(callAtCallRate = true)
-        // Default: PCM mono 8/16/24/32/48 kHz plus the three Opus rates.
-        assertEquals(0x70004154, format(base, "telephony")["audioOutputFormats"])
-        // On: PCM mono 8, 16, 24 and 32 kHz; no Opus, no 44.1 or 48 kHz.
-        assertEquals(0x154, format(on, "telephony")["audioOutputFormats"])
-        // The call microphone is offered at the same rates; every other stream is untouched.
-        assertEquals(0x70004154, format(base, "telephony")["audioInputFormats"])
-        assertEquals(0x154, format(on, "telephony")["audioInputFormats"])
-        // Without a microphone there is still no input offer.
-        assertFalse(format(on.copy(microphone = false), "telephony").containsKey("audioInputFormats"))
-        for (audioType in listOf("default", "alert", "media", "speechRecognition", "compatibility")) {
-            assertEquals(format(base, audioType), format(on, audioType))
-        }
-    }
-
-    @Test
-    fun callAtCallRateIsOfferedOverUsbOnly() {
-        val on = AirPlayConfig(
-            deviceName = "test",
-            deviceId = "02:00:00:00:00:02",
-            btMac = "02:00:00:00:00:02",
-            sourceVersion = "366.0",
-            main = AirPlayDisplayConfig(widthPixels = 1280, heightPixels = 720),
-            microphone = true,
-            callAtCallRate = true,
-        )
-        fun telephony(config: AirPlayConfig) =
-            (AirPlayInfoPlist.build(config)["audioFormats"] as List<*>).map { it as Map<*, *> }
-                .single { it["type"] == 100 && it["audioType"] == "telephony" }
-        assertEquals(0x154, telephony(on.forTransport(wireless = false))["audioOutputFormats"])
-        // Over Wi-Fi the usual offer, Opus included.
-        assertEquals(0x70004154, telephony(on.forTransport(wireless = true))["audioOutputFormats"])
-        assertEquals(0x70004154, telephony(on.forTransport(wireless = true))["audioInputFormats"])
-        assertEquals(on.copy(callAtCallRate = false), on.forTransport(wireless = true))
     }
 }

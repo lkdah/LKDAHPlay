@@ -1,7 +1,6 @@
 package com.shilapi.xcertplay.transport
 
 import android.annotation.SuppressLint
-import com.shilapi.xcertplay.compat.Base64Compat
 import java.io.ByteArrayInputStream
 import java.nio.charset.StandardCharsets
 import java.security.GeneralSecurityException
@@ -10,10 +9,12 @@ import java.security.KeyStore
 import java.security.cert.CertificateFactory
 import java.security.cert.X509Certificate
 import java.security.spec.PKCS8EncodedKeySpec
+import java.util.Base64
 import javax.net.ssl.KeyManagerFactory
 import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLEngine
 import javax.net.ssl.X509TrustManager
+import android.util.Log
 
 /**
  * Builds an unstarted client TLS engine for the dedicated USB Lockdown channel.
@@ -43,12 +44,20 @@ object LockdownTlsEngineFactory {
             val keyManagers = KeyManagerFactory.getInstance("PKIX").apply {
                 init(keyStore, password)
             }.keyManagers
-            val context = SSLContext.getInstance("TLS").apply {
+            // CS11: 本车机 ROM 的 SSLEngine 仅支持 TLSv1/SSLv3（现代 iOS 拒绝）——
+            // 4.4 上改用打包的 Conscrypt（自带 TLS1.2/1.3 与 armeabi-v7a 原生库）；失败则退回平台实现
+            val tlsContext = try {
+                SSLContext.getInstance("TLS", org.conscrypt.Conscrypt.newProvider())
+            } catch (error: Throwable) {
+                Log.w("xcertplay-tls", "conscrypt unavailable; falling back to platform TLS", error)
+                SSLContext.getInstance("TLS")
+            }
+            val context = tlsContext.apply {
                 init(keyManagers, arrayOf(UsbLockdownTrustManager), null)
             }
             return context.createSSLEngine(PEER_HOST, PEER_PORT).apply {
                 useClientMode = true
-                sslParameters = sslParameters.apply { endpointIdentificationAlgorithm = null }
+                // CS11: 4.4 默认即不做主机名校验（正是本处所需）。
             }
         } finally {
             password.fill('\u0000')
@@ -64,7 +73,7 @@ object LockdownTlsEngineFactory {
         if (begin < 0 || end < 0) throw GeneralSecurityException("Invalid PKCS#8 private key PEM")
         val encoded = pem.copyOfRange(begin + BEGIN_PRIVATE_KEY.size, end)
         return try {
-            Base64Compat.decodeMime(encoded)
+            Base64.getMimeDecoder().decode(encoded)
         } catch (error: IllegalArgumentException) {
             throw GeneralSecurityException("Invalid PKCS#8 private key PEM", error)
         } finally {

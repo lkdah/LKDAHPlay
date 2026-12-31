@@ -5,7 +5,8 @@ import org.concentus.OpusSignal
 
 /**
  * Opus encoder in pure Java (Concentus, a port of the Opus reference library) for head units whose
- * Android has no MediaCodec Opus encoder. Kept free of Android types so it stays testable on the JVM.
+ * Android has no MediaCodec Opus encoder. Kept free of Android types so it stays testable on the JVM
+ * and so a device that cannot load `libdiplay_opus.so` can still send the microphone as Opus.
  */
 internal class SoftwareOpusEncoder(
     bitrate: Int,
@@ -24,6 +25,8 @@ internal class SoftwareOpusEncoder(
             setSignalType(OpusSignal.OPUS_SIGNAL_VOICE)
         }
     } catch (error: Throwable) {
+        // Any Throwable, not just Exception: the initializer restores a static state machine and an
+        // unsupported parameter can surface as Error (complexity 11 throws for instance).
         onError("software Opus encoder unavailable", error)
         null
     }
@@ -41,15 +44,16 @@ internal class SoftwareOpusEncoder(
         } catch (error: Exception) {
             failed(encoder, error)
         } catch (error: AssertionError) {
-            // Concentus checks the reference library's debug assertions in every build and throws an Error,
-            // which ended the microphone thread and DiPlay with it (#865). A failed check costs this frame only.
+            // Concentus compiles the reference library's debug asserts into every build and throws an
+            // Error, not an Exception. Letting one escape ended the microphone thread and took DiPlay with
+            // it (upstream #865, fixed in 4791f5d0). A failed check costs this frame, nothing more.
             failed(encoder, error)
         }
     }
 
     private fun failed(encoder: org.concentus.OpusEncoder, error: Throwable): List<ByteArray> {
         if (failures++ < MAX_REPORTED_FAILURES) onError("software Opus encode failed", error)
-        // The frame stopped part way through, so the next one starts from a clean encoder state.
+        // The frame stopped part way through, so the next one has to start from a clean encoder state.
         runCatching { encoder.resetState() }
         return emptyList()
     }
@@ -64,7 +68,11 @@ internal class SoftwareOpusEncoder(
         const val FRAME_SAMPLES = 960
         const val FRAME_BYTES = FRAME_SAMPLES * CHANNELS * 2
 
-        /** Speech matched complexity 10 in tests at about three quarters of its CPU time. */
+        /**
+         * Speech matched complexity 10 in the upstream tests at about three quarters of its CPU time.
+         * The CS11 has four Cortex-A9 cores at 1.0 GHz and no NEON Opus, so the cheaper setting is the
+         * one that can keep up with the 50 packets per second the uplink needs.
+         */
         const val DEFAULT_COMPLEXITY = 5
         private const val MAX_PACKET_BYTES = 1_275
         private const val MAX_REPORTED_FAILURES = 3

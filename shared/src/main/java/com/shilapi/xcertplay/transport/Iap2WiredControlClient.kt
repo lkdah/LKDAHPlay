@@ -29,7 +29,6 @@ class Iap2WiredControlClient(
         vehicleStatusProvider: VehicleStatusProvider? = null,
         onIncoming: (Iap2Frame) -> Unit = {},
         onProgress: (String) -> Unit = {},
-        startSessionAgain: () -> StartAgain = { StartAgain.DONE },
     ): Iap2WiredControlResult {
         require(availableCurrentMilliAmps in 0..0xffff) {
             "availableCurrentMilliAmps must be in 0..65535"
@@ -39,11 +38,13 @@ class Iap2WiredControlClient(
         }
 
         val deadlineNanos = Iap2ControlDeadline(timeoutMillis)
+        // 0x5001/0x5201 repeat every second; one line each would dominate the report.
+        val rxLog = Iap2RxLog()
         val identified = identification.withVehicleStatusFrom(vehicleStatusProvider)
         if (identified.vehicleStatusEnabled != identification.vehicleStatusEnabled) {
             onProgress("iap2 no battery reading: not declaring an electric vehicle")
         }
-        Iap2IdentificationClient(session).identify(identified, requireRemaining(deadlineNanos), onProgress)
+        Iap2IdentificationClient(session).identify(identified, requireRemaining(deadlineNanos))
         onProgress("iap2 identification accepted")
         var stage = Iap2WiredControlStage.IDENTIFIED
         mfi.run(session, requireRemaining(deadlineNanos), onProgress)
@@ -54,14 +55,10 @@ class Iap2WiredControlClient(
         send(powerSourceUpdate(availableCurrentMilliAmps), deadlineNanos)
         for (subscription in subscriptions()) send(subscription, deadlineNanos)
         stage = Iap2WiredControlStage.SUBSCRIBED
-        onProgress("iap2 power/subscriptions sent availableCurrentMa=$availableCurrentMilliAmps")
+        onProgress("iap2 power/subscriptions sent")
 
         var forwardedFrames = 0
-        val rxLog = Iap2RxLog()
         var carPlayStartSessions = 0
-        // Only availability (0x4300) replies consume the cap; carPlayStartSessions stays the reported total.
-        var availabilityReplies = 0
-        var startAgainDecided = false
         val location = Iap2LocationReporter(locationProvider, onProgress)
         val vehicleStatus = Iap2VehicleStatusReporter(vehicleStatusProvider, onProgress)
         try {
@@ -72,23 +69,7 @@ class Iap2WiredControlClient(
                 }
                 location.tick { send(it, deadlineNanos) }
                 vehicleStatus.tick { send(it, deadlineNanos) }
-                var startAgainPending = false
-                if (!startAgainDecided && stage == Iap2WiredControlStage.CARPLAY_START_SENT) {
-                    when (startSessionAgain()) {
-                        StartAgain.WAIT -> startAgainPending = true
-                        StartAgain.DONE -> startAgainDecided = true
-                        StartAgain.SEND -> {
-                            startAgainDecided = true
-                            send(carPlayStartSession(endpoint), deadlineNanos)
-                            // A retry is still sent without a cap check and does not use an availability slot.
-                            carPlayStartSessions++
-                            onProgress(START_SESSION_AGAIN_PROGRESS)
-                        }
-                    }
-                }
-                val pollTimeout = vehicleStatus.pollTimeout(location.pollTimeout(remaining)).let {
-                    if (startAgainPending) minOf(it, START_AGAIN_POLL_MILLIS) else it
-                }
+                val pollTimeout = vehicleStatus.pollTimeout(location.pollTimeout(remaining))
                 val incoming = session.recv(pollTimeout)
                 if (incoming == null) {
                     if (session.isClosed) {
@@ -114,17 +95,12 @@ class Iap2WiredControlClient(
                     CARPLAY_AVAILABILITY -> {
                         onProgress("iap2 rx=0x4300 carplay-availability")
                         onProgress(carPlayAvailabilitySummary(incoming.payload))
-                        // DiPlay answers at most MAX_CARPLAY_START_SESSION_SENDS availability
-                        // notifications; it still does not gate the reply on the advertised boolean.
-                        if (!carPlayAvailabilityReplyAllowed(availabilityReplies, MAX_CARPLAY_START_SESSION_SENDS)) {
-                            onProgress("iap2 0x4301 ignored: maximum CarPlay StartSession sends reached")
-                        } else {
-                            send(carPlayStartSession(endpoint), deadlineNanos)
-                            stage = Iap2WiredControlStage.CARPLAY_START_SENT
-                            availabilityReplies++
-                            carPlayStartSessions++
-                            onProgress("iap2 tx=0x4301 carplay-start-session")
-                        }
+                        // LIVI sends its wired answer on every availability notification; do not gate it on
+                        // the phone's advertised availability boolean.
+                        send(carPlayStartSession(endpoint), deadlineNanos)
+                        stage = Iap2WiredControlStage.CARPLAY_START_SENT
+                        carPlayStartSessions++
+                        onProgress("iap2 tx=0x4301 carplay-start-session")
                     }
 
                     Iap2LocationMessages.START_LOCATION_INFORMATION, Iap2LocationMessages.STOP_LOCATION_INFORMATION -> {
@@ -151,21 +127,14 @@ class Iap2WiredControlClient(
         session.send(frame, requireRemaining(deadlineNanos))
     }
 
-    /** Asked while a session is awaited after `carplay-start-session`; see WiredStartAgain. */
-    enum class StartAgain { WAIT, SEND, DONE }
-
     companion object {
         const val NO_TIMEOUT_MILLIS = Long.MAX_VALUE
-        const val START_SESSION_AGAIN_PROGRESS =
-            "iap2 tx=0x4301 carplay-start-session again: no AirPlay connection since the USB network opened"
-        private const val START_AGAIN_POLL_MILLIS = 500L
         private const val CARPLAY_AVAILABILITY = 0x4300
         private const val CARPLAY_START_SESSION = 0x4301
         private const val DEFAULT_TIMEOUT_MILLIS = 60_000L
         private const val MAX_TIMEOUT_MILLIS = 24 * 60 * 60 * 1_000L
         private const val MAX_RECV_TIMEOUT_MILLIS = 5 * 60 * 1_000L
         private const val NANOS_PER_MILLISECOND = 1_000_000L
-        internal const val MAX_CARPLAY_START_SESSION_SENDS = 3
 
         /** Exact LIVI wired PowerSourceUpdate encoding: current and the charge-if-powered flag. */
         fun powerSourceUpdate(availableCurrentMilliAmps: Int): Iap2Frame =
@@ -190,7 +159,7 @@ class Iap2WiredControlClient(
                 val available = availability?.available
                 val transport = availability?.identifier
                 "iap2 4300 wiredAvailable=$available usbTransport=${transport ?: "none"}"
-            } catch (error: Exception) {
+            } catch (error: RuntimeException) {
                 "iap2 4300 decode failed: ${error.message}"
             }
         }
@@ -257,6 +226,3 @@ data class Iap2WiredControlResult(
     val forwardedFrames: Int,
     val carPlayStartSessionsSent: Int,
 )
-
-/** Pure cap decision for 0x4300 replies, kept out of the loop so it can be tested directly. */
-internal fun carPlayAvailabilityReplyAllowed(replies: Int, cap: Int): Boolean = replies < cap

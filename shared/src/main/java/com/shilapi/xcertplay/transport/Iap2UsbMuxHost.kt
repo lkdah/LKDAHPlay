@@ -3,14 +3,7 @@ package com.shilapi.xcertplay.transport
 import android.util.Log
 import java.io.Closeable
 import java.util.ArrayDeque
-import java.util.concurrent.atomic.AtomicInteger
-
-/**
- * Bounds the queued receive bytes for one wired TCP connection. Wired sessions disable iAP2
- * acknowledgements and ACK a payload as soon as it is queued, so a slow reader has no backpressure;
- * 8 MiB clears the 2 MiB artwork limit with room for a busy head unit to fall behind.
- */
-internal const val MAX_RECEIVED_BYTES = 8 * 1024 * 1024
+import com.shilapi.xcertplay.compat.WorkerThreads
 
 /**
  * USBMUX version-2 host over an already claimed iPhone bulk pipe.
@@ -31,10 +24,11 @@ class Iap2UsbMuxHost private constructor(
     private var failure: IphoneUsbException? = null
     private var nextMuxSequence = 0
     private var nextMuxAcknowledgement = 0
-    private var receivedFrames = 0
-    private val loggedControlFrames = AtomicInteger()
-    private val loggedLargeWrites = AtomicInteger()
     private var nextSourcePort = FIRST_SOURCE_PORT
+    // One log line per frame filled logcat within a minute of a wired session (upstream #634).
+    // Large writes and pure ACKs share a budget; SYN/FIN/RST stay unlimited because those are the
+    // lines that explain a failed wired session (upstream 2cce3825 / 8e739c52).
+    private val logBudget = UsbmuxLogBudget()
     private lateinit var readerThread: Thread
     private val receiveFrames = UsbMuxFrameBuffer { line ->
         Log.w("xcertplay-usb", line)
@@ -94,15 +88,15 @@ class Iap2UsbMuxHost private constructor(
         flags: Int,
         payload: ByteArray,
     ) {
-        if (payload.size > 512 && loggedLargeWrites.incrementAndGet() <= LOGGED_RX_FRAMES) Log.i("xcertplay-usb", "usbmux TX source=$sourcePort destination=$destinationPort bytes=${payload.size} seq=$sequence ack=$acknowledgement")
+        if (payload.size > 512 && logBudget.largeWrite()) Log.i("xcertplay-usb", "usbmux TX source=$sourcePort destination=$destinationPort bytes=${payload.size} seq=$sequence ack=$acknowledgement")
         val tcp = ByteArray(TCP_HEADER_BYTES + payload.size)
-        putU16(tcp, 0, sourcePort)
-        putU16(tcp, 2, destinationPort)
-        putU32(tcp, 4, sequence)
-        putU32(tcp, 8, acknowledgement)
+        writeU16Be(tcp, 0, sourcePort)
+        writeU16Be(tcp, 2, destinationPort)
+        writeU32Be(tcp, 4, sequence)
+        writeU32Be(tcp, 8, acknowledgement)
         tcp[12] = (TCP_HEADER_BYTES / 4 shl 4).toByte()
         tcp[13] = flags.toByte()
-        putU16(tcp, 14, TCP_WINDOW_FIELD)
+        writeU16Be(tcp, 14, TCP_WINDOW_FIELD)
         payload.copyInto(tcp, TCP_HEADER_BYTES)
         sendFrame(PROTOCOL_TCP, tcp)
     }
@@ -117,46 +111,65 @@ class Iap2UsbMuxHost private constructor(
 
     private fun begin() {
         val version = ByteArray(VERSION_MESSAGE_BYTES)
-        putU32(version, 0, PROTOCOL_VERSION)
-        putU32(version, 4, VERSION_MESSAGE_BYTES)
-        putU32(version, 8, USBMUX_VERSION)
+        writeU32Be(version, 0, PROTOCOL_VERSION)
+        writeU32Be(version, 4, VERSION_MESSAGE_BYTES)
+        writeU32Be(version, 8, USBMUX_VERSION)
         pipe.write(version, HANDSHAKE_TIMEOUT_MILLIS.toInt())
-        // The phone replies with the same proto=0, length=20, version=2 packet. Protocol 1 is not
-        // a distinct "version reply" here; waiting for it discards the valid reply and times out.
-        val deadline = System.nanoTime() + HANDSHAKE_TIMEOUT_MILLIS * NANOS_PER_MILLISECOND
-        var staleFrames = 0
-        var reply: UsbMuxFrame
-        while (true) {
-            val remainingNanos = deadline - System.nanoTime()
-            if (remainingNanos <= 0) {
-                throw IphoneUsbException.TimedOut("Timed out waiting for the USBMUX version reply")
+        // requestWait() on API 19 has no timeout, so the deadline below is not enforceable by the
+        // read itself. One timer for the handshake (not per read) closes the pipe at the deadline,
+        // turning "the phone never answered" from a permanent thread hang into one failed connect.
+        val handshakeWatchdog = java.util.Timer("usbmux-handshake", true)
+        handshakeWatchdog.schedule(object : java.util.TimerTask() {
+            override fun run() {
+                val line = "USBMUX handshake timed out after ${HANDSHAKE_TIMEOUT_MILLIS}ms; closing the pipe"
+                Log.w("xcertplay-usb", line)
+                runCatching { onDiagnostic(line) }
+                runCatching { pipe.close() }
             }
-            val remainingMillis = (remainingNanos + NANOS_PER_MILLISECOND - 1) / NANOS_PER_MILLISECOND
-            reply = takeFrame(remainingMillis)
-                ?: throw IphoneUsbException.TimedOut("Timed out waiting for the USBMUX version reply")
-            if (
-                reply.protocol == PROTOCOL_VERSION &&
-                reply.length == VERSION_MESSAGE_BYTES &&
-                reply.word8 == USBMUX_VERSION
-            ) {
-                break
+        }, HANDSHAKE_TIMEOUT_MILLIS)
+        try {
+            // The phone replies with the same proto=0, length=20, version=2 packet. Protocol 1 is not
+            // a distinct "version reply" here; waiting for it discards the valid reply and times out.
+            val deadline = System.nanoTime() + HANDSHAKE_TIMEOUT_MILLIS * NANOS_PER_MILLISECOND
+            var staleFrames = 0
+            var reply: UsbMuxFrame
+            while (true) {
+                val remainingNanos = deadline - System.nanoTime()
+                if (remainingNanos <= 0) {
+                    throw IphoneUsbException.TimedOut("Timed out waiting for the USBMUX version reply")
+                }
+                val remainingMillis = (remainingNanos + NANOS_PER_MILLISECOND - 1) / NANOS_PER_MILLISECOND
+                reply = takeFrame(remainingMillis)
+                    ?: throw IphoneUsbException.TimedOut("Timed out waiting for the USBMUX version reply")
+                if (
+                    reply.protocol == PROTOCOL_VERSION &&
+                    reply.length == VERSION_MESSAGE_BYTES &&
+                    reply.word8 == USBMUX_VERSION
+                ) {
+                    break
+                }
+                // Android can leave already-received TCP payloads queued in the bulk endpoint when
+                // an app process is replaced. They belong to the previous host instance and must not
+                // be mistaken for the version reply sent in response to the new handshake.
+                if (reply.protocol != PROTOCOL_TCP || ++staleFrames > MAX_STALE_HANDSHAKE_FRAMES) {
+                    throw IphoneUsbException.Protocol(
+                        "Invalid USBMUX version reply: proto=${reply.protocol} " +
+                            "length=${reply.length} version=${reply.word8}",
+                    )
+                }
+                Log.i("xcertplay-usb", "discarding stale usbmux TCP frame before version reply")
             }
-            // Android can leave already-received TCP payloads queued in the bulk endpoint when
-            // an app process is replaced. They belong to the previous host instance and must not
-            // be mistaken for the version reply sent in response to the new handshake.
-            if (reply.protocol != PROTOCOL_TCP || ++staleFrames > MAX_STALE_HANDSHAKE_FRAMES) {
-                throw IphoneUsbException.Protocol(
-                    "Invalid USBMUX version reply: proto=${reply.protocol} " +
-                        "length=${reply.length} version=${reply.word8}",
-                )
-            }
-            Log.i("xcertplay-usb", "discarding stale usbmux TCP frame before version reply")
+            Log.i("xcertplay-usb", "usbmux version accepted: ${reply.word8}")
+            // Optional reply padding is handled by the incremental framer. Retain a possible
+            // fragmented/coalesced next frame instead of discarding the entire remainder.
+            sendFrame(PROTOCOL_SETUP, byteArrayOf(SETUP_VALUE.toByte()))
+        } finally {
+            handshakeWatchdog.cancel()
         }
-        Log.i("xcertplay-usb", "usbmux version accepted: ${reply.word8}")
-        // Optional reply padding is handled by the incremental framer. Retain a possible
-        // fragmented/coalesced next frame instead of discarding the entire remainder.
-        sendFrame(PROTOCOL_SETUP, byteArrayOf(SETUP_VALUE.toByte()))
-        readerThread = Thread(::readerLoop, "iap2-usbmux-reader").apply {
+        readerThread = WorkerThreads.create({
+            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO)
+            readerLoop()
+        }, "iap2-usbmux-reader").apply {
             isDaemon = true
             start()
         }
@@ -171,12 +184,7 @@ class Iap2UsbMuxHost private constructor(
                 receiveFrames.takeFrame()?.let { frame ->
                     // LIVI only trusts the length field on receive: iPhone replies do not
                     // carry the 0xFEEDFACE word in the header's fourth field.
-                    // One line per frame filled logcat within a minute of a wired session (#634).
-                    if (++receivedFrames <= LOGGED_RX_FRAMES) Log.i(
-                        "xcertplay-usb",
-                        "usbmux rx proto=${frame.protocol} length=${frame.length} word8=0x" +
-                            frame.word8.toUInt().toString(16),
-                    )
+                    // CS11 perf: per-frame logging removed — runs at hundreds of frames/s.
                     nextMuxAcknowledgement = frame.sequence
                     return frame
                 }
@@ -197,11 +205,11 @@ class Iap2UsbMuxHost private constructor(
             nextMuxSequence to nextMuxAcknowledgement
         }
         val frame = ByteArray(MUX_HEADER_BYTES + payload.size)
-        putU32(frame, 0, protocol)
-        putU32(frame, 4, frame.size)
-        putU32(frame, 8, MUX_MAGIC)
-        putU16(frame, 12, sequenceAndAcknowledgement.first)
-        putU16(frame, 14, sequenceAndAcknowledgement.second)
+        writeU32Be(frame, 0, protocol)
+        writeU32Be(frame, 4, frame.size)
+        writeU32Be(frame, 8, MUX_MAGIC)
+        writeU16Be(frame, 12, sequenceAndAcknowledgement.first)
+        writeU16Be(frame, 14, sequenceAndAcknowledgement.second)
         payload.copyInto(frame, MUX_HEADER_BYTES)
         try {
             pipe.write(frame, WRITE_TIMEOUT_MILLIS)
@@ -240,12 +248,15 @@ class Iap2UsbMuxHost private constructor(
         if (tcpHeaderBytes < TCP_HEADER_BYTES || tcpHeaderBytes > length) {
             throw IphoneUsbException.Protocol("Invalid USBMUX TCP header length")
         }
-        val destinationPort = readU16(frame, offset + 2)
-        if (length == tcpHeaderBytes && (frame[13].toInt() and TCP_SYN_FIN_RST != 0 || loggedControlFrames.incrementAndGet() <= LOGGED_RX_FRAMES)) Log.i("xcertplay-usb", "usbmux TCP control destination=$destinationPort flags=${frame[13].toInt() and 0xff} ack=${readU32(frame, 8)} window=${readU16(frame, 14)}")
+        val destinationPort = readU16Be(frame, offset + 2)
+        // Only pure ACKs count against the cap; a late reset or close is what support needs.
+        if (length == tcpHeaderBytes && logBudget.controlFrame(frame[offset + 13].toInt() and 0xff)) {
+            Log.i("xcertplay-usb", "usbmux TCP control destination=$destinationPort flags=${frame[13].toInt() and 0xff} ack=${readU32Be(frame, 8)} window=${readU16Be(frame, 14)}")
+        }
         val connection = synchronized(stateLock) { connections[destinationPort] } ?: return
         connection.onPacket(
             flags = frame[offset + 13].toInt() and 0xff,
-            sequence = readU32(frame, offset + 4),
+            sequence = readU32Be(frame, offset + 4),
             payload = frame.copyOfRange(offset + tcpHeaderBytes, offset + length),
         )
     }
@@ -277,7 +288,6 @@ class Iap2UsbMuxHost private constructor(
 
     companion object {
         const val LOCKDOWN_PORT = 62078
-        private const val LOGGED_RX_FRAMES = 50
 
         private const val PROTOCOL_VERSION = 0
         private const val PROTOCOL_SETUP = 2
@@ -287,9 +297,31 @@ class Iap2UsbMuxHost private constructor(
         private const val MUX_MAGIC = 0xfeedface.toInt()
         private const val VERSION_MESSAGE_BYTES = 20
         private const val NANOS_PER_MILLISECOND = 1_000_000L
-        private const val MUX_HEADER_BYTES = 16
-        private const val TCP_HEADER_BYTES = 20
-        private const val TCP_SYN_FIN_RST = 0x07
+
+        /** USBMUX header in front of every payload written to the bulk pipe. */
+        internal const val MUX_HEADER_BYTES = 16
+
+        /** USBMUX TCP header carried inside a PROTOCOL_TCP frame's payload. */
+        internal const val TCP_HEADER_BYTES = 20
+
+        /**
+         * Largest TCP payload whose MUX frame still fits one usbfs bulk transfer.
+         *
+         * The read path has to stay under the same 16 KiB single-URB ceiling
+         * ([USBFS_BULK_URB_CEILING_BYTES], see UsbReadQueuePolicy): Android documents the bound for
+         * `UsbRequest.queue` on API < 28, and this ROM's usbfs is the same driver, so the write path
+         * is chunked to it as well. Derived from the two header sizes so the frame - not just the
+         * payload - is what fits; the previous 16 KiB payload allowed a 16420-byte bulkTransfer,
+         * which is 36 bytes over the ceiling.
+         *
+         * `bulkTransfer`'s own limit is not documented - the 16 KiB value is verified for this
+         * platform's read path, not measured for bulk writes - so this is deliberately unconditional
+         * insurance rather than a platform test. One -1 returned by a 16420-byte bulkTransfer on the
+         * head unit would prove the write path needs it too (docs/_digest/44).
+         */
+        internal const val MAX_TCP_SEND_PAYLOAD_BYTES =
+            USBFS_BULK_URB_CEILING_BYTES - MUX_HEADER_BYTES - TCP_HEADER_BYTES
+
         private const val TCP_WINDOW_FIELD = 512
         private const val FIRST_SOURCE_PORT = 1
         private const val HANDSHAKE_TIMEOUT_MILLIS = 60_000L
@@ -315,26 +347,6 @@ class Iap2UsbMuxHost private constructor(
             }
         }
 
-        private fun putU16(target: ByteArray, offset: Int, value: Int) {
-            target[offset] = (value ushr 8).toByte()
-            target[offset + 1] = value.toByte()
-        }
-
-        private fun putU32(target: ByteArray, offset: Int, value: Int) {
-            target[offset] = (value ushr 24).toByte()
-            target[offset + 1] = (value ushr 16).toByte()
-            target[offset + 2] = (value ushr 8).toByte()
-            target[offset + 3] = value.toByte()
-        }
-
-        private fun readU16(source: ByteArray, offset: Int): Int =
-            ((source[offset].toInt() and 0xff) shl 8) or (source[offset + 1].toInt() and 0xff)
-
-        private fun readU32(source: ByteArray, offset: Int): Int =
-            ((source[offset].toInt() and 0xff) shl 24) or
-                ((source[offset + 1].toInt() and 0xff) shl 16) or
-                ((source[offset + 2].toInt() and 0xff) shl 8) or
-                (source[offset + 3].toInt() and 0xff)
     }
 }
 
@@ -347,19 +359,22 @@ class Iap2UsbMuxTcpConnection internal constructor(
     private val stateLock = Object()
     private val writeLock = Any()
     private val received = ArrayDeque<ByteArray>()
-    private var receivedBytes = 0
     private var nextSequence = 0
     private var nextAcknowledgement = 0
     private var connected = false
     private var closed = false
     private var failure: IphoneUsbException? = null
 
-    /** Sends [data] as an ordered byte stream, split into USBMUX TCP payloads of at most 16 KiB. */
+    /**
+     * Sends [data] as an ordered byte stream, split into USBMUX TCP payloads small enough that one
+     * USBMUX frame still fits a single usbfs bulk transfer
+     * ([Iap2UsbMuxHost.MAX_TCP_SEND_PAYLOAD_BYTES]).
+     */
     override fun send(data: ByteArray) {
         synchronized(stateLock) { checkConnectedLocked() }
         var offset = 0
         while (offset < data.size) {
-            val count = minOf(MAX_SEND_PAYLOAD_BYTES, data.size - offset)
+            val count = minOf(Iap2UsbMuxHost.MAX_TCP_SEND_PAYLOAD_BYTES, data.size - offset)
             val chunk = data.copyOfRange(offset, offset + count)
             synchronized(writeLock) {
                 val sequenceAndAck = synchronized(stateLock) {
@@ -404,13 +419,10 @@ class Iap2UsbMuxTcpConnection internal constructor(
                 return ByteArray(0)
             }
             val packet = received.removeFirst()
-            receivedBytes -= packet.size
             return if (packet.size <= maxBytes) {
                 packet
             } else {
-                val tail = packet.copyOfRange(maxBytes, packet.size)
-                received.addFirst(tail)
-                receivedBytes += tail.size
+                received.addFirst(packet.copyOfRange(maxBytes, packet.size))
                 packet.copyOf(maxBytes)
             }
         }
@@ -515,38 +527,11 @@ class Iap2UsbMuxTcpConnection internal constructor(
             return
         }
         if (payload.isNotEmpty()) {
-            var overflow = false
             synchronized(stateLock) {
                 if (closed) return
-                if (receivedBytes + payload.size > MAX_RECEIVED_BYTES) {
-                    // TCP is a reliable ordered stream: silently dropping the oldest payload would
-                    // corrupt the stream and then ACK bytes we never delivered. Fail the connection
-                    // loudly instead, matching the other bounded receive queues in this module.
-                    failure = IphoneUsbException.Protocol(
-                        "USBMUX TCP receive buffer for port $destinationPort exceeded $MAX_RECEIVED_BYTES bytes",
-                    )
-                    closed = true
-                    received.clear()
-                    receivedBytes = 0
-                    stateLock.notifyAll()
-                    overflow = true
-                } else {
-                    nextAcknowledgement += payload.size
-                    received.addLast(payload)
-                    receivedBytes += payload.size
-                    stateLock.notifyAll()
-                }
-            }
-            if (overflow) {
-                // Leave the phone a reset before dropping the connection, as abort() does, so its
-                // service is not left half-open until its own timeout. Best effort: the pipe may be gone.
-                try {
-                    sendControl(TCP_RST or TCP_ACK)
-                } catch (_: IphoneUsbException) {
-                    // A failed reset cannot make the local connection usable again.
-                }
-                host.removeConnection(this)
-                return
+                nextAcknowledgement += payload.size
+                received.addLast(payload)
+                stateLock.notifyAll()
             }
             sendControl(TCP_ACK)
         }
@@ -586,7 +571,6 @@ class Iap2UsbMuxTcpConnection internal constructor(
         const val TCP_SYN = 0x02
         const val TCP_RST = 0x04
         const val TCP_ACK = 0x10
-        const val MAX_SEND_PAYLOAD_BYTES = 16 * 1024
         const val NANOS_PER_MILLISECOND = 1_000_000L
     }
 }

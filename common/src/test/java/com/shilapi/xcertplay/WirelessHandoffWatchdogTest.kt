@@ -1,5 +1,6 @@
 package com.shilapi.xcertplay
 
+import com.shilapi.xcertplay.transport.KernelSessionNetwork
 import android.bluetooth.BluetoothSocket
 import android.content.Context
 import android.content.ContextWrapper
@@ -41,10 +42,6 @@ class WirelessHandoffWatchdogTest {
     private var hotspotCloses = 0
     private var confirmations = 0
     private lateinit var proof: Any
-    // Whether a surface is attached for the main screen; false while CarPlay is hidden.
-    @Volatile private var screenAttached = true
-    // How many times a main-screen surface has been attached (AndroidMediaSink.videoOutputAttachments).
-    @Volatile private var screenAttachments = 0L
 
     @Before fun setUp() {
         val config = AirPlayConfig("test", "test", "", "1", AirPlayDisplayConfig(800, 480))
@@ -58,11 +55,8 @@ class WirelessHandoffWatchdogTest {
         }, CarPlayRuntimeConfig(mfiTarget = MfiTarget.LOCAL, transport = CarPlayTransport.WIRELESS,
             identification = Iap2IdentificationConfig(name = "test", modelIdentifier = "test", manufacturer = "test",
                 serialNumber = "test", firmwareVersion = "1", hardwareVersion = "1", carPlayUsbInterfaceNumber = 3)),
-            config, identity, PairingStore(), listener, object : AirPlayMediaHandler {
-                override fun hasMainScreenOutput(): Boolean = screenAttached
-                override fun mainScreenOutputAttachments(): Long = screenAttachments
-            }, statuses::add)
-        session = AirPlaySession(Socket(), config, identity, PairingStore(), null, listener, object : AirPlayMediaHandler {})
+            config, identity, PairingStore(), listener, object : AirPlayMediaHandler {}, statuses::add)
+        session = AirPlaySession(KernelSessionNetwork.wrap(Socket()), config, identity, PairingStore(), null, listener, object : AirPlayMediaHandler {})
         val phase = controller.javaClass.getDeclaredField("phase").apply { isAccessible = true }
         phase.set(controller, phase.type.enumConstants.first { it.toString() == "WIRELESS" })
         flag("wirelessHandoffRequested").set(true)
@@ -93,7 +87,7 @@ class WirelessHandoffWatchdogTest {
         assertEquals(0, confirmations)
     }
 
-    @Test fun renderedVideoWithoutTunnelPreservesBootstrapAndReportsFallbackOnce() {
+    @Test fun renderedVideoWithoutTunnelReleasesOnlyBootstrapAndReportsFallbackOnce() {
         proofCall("rendered", 0, session)
         timeout()
         timeout()
@@ -101,7 +95,7 @@ class WirelessHandoffWatchdogTest {
         assertEquals(0, hotspotCloses)
         assertSame(session, ReflectionHelpers.getField(controller, "activeSession"))
         assertEquals(listOf(CarPlayStatus.WirelessActiveFallback), statuses)
-        verify(bootstrap, never()).close()
+        verify(bootstrap, times(1)).close()
         assertTrue(diagnostics.any { it.startsWith("STEP handoff/fallback:") && it.contains("tunnel iAP2 unavailable") })
         assertFalse(diagnostics.any { it.startsWith("STEP handoff/complete:") })
         assertEquals(0, confirmations)
@@ -122,61 +116,6 @@ class WirelessHandoffWatchdogTest {
         assertEquals(0, hotspotCloses)
         assertEquals(listOf(CarPlayStatus.WirelessActive), statuses)
         verify(bootstrap, times(1)).close()
-    }
-
-    @Test fun aLateTunnelPromotesFallbackAndClosesBluetoothOnlyOnce() {
-        proofCall("rendered", 0, session)
-        timeout()
-        assertEquals(listOf(CarPlayStatus.WirelessActiveFallback), statuses)
-        val closing = CountDownLatch(1)
-        doAnswer { closing.countDown(); null }.`when`(bootstrap).close()
-        tunnelReady(0)
-        tunnelReady(0)
-        assertTrue(closing.await(2, TimeUnit.SECONDS))
-        awaitHandoff()
-        assertEquals(listOf(CarPlayStatus.WirelessActiveFallback, CarPlayStatus.WirelessActive), statuses)
-        verify(bootstrap, times(1)).close()
-        assertFalse(flag("wirelessHandoffFellBack").get())
-        assertEquals(0, hotspotCloses)
-    }
-
-    @Test fun aQueuedTunnelCompletionCannotCloseTheNextGenerationsBootstrap() {
-        val replacement = mock(BluetoothSocket::class.java)
-        val lock = ReflectionHelpers.getField<Any>(controller, "wirelessResourceLock")
-        synchronized(lock) {
-            tunnelReady(0)
-            // Force replacement to win before the queued completion can claim its resources.
-            ReflectionHelpers.getField<AtomicInteger>(controller, "wirelessGeneration").set(1)
-            ReflectionHelpers.setField(controller, "bluetoothSocket", replacement)
-            flag("wirelessActiveReported").set(false)
-            flag("wirelessTunnelReady").set(false)
-        }
-        awaitHandoff()
-        verify(bootstrap, never()).close()
-        verify(replacement, never()).close()
-        assertTrue(statuses.isEmpty())
-    }
-
-    @Test fun tunnelReadinessWithoutAHandoffRequestDoesNotReleaseBluetooth() {
-        flag("wirelessHandoffRequested").set(false)
-        tunnelReady(0)
-        awaitHandoff()
-        verify(bootstrap, never()).close()
-        assertTrue(statuses.isEmpty())
-        assertTrue(flag("wirelessTunnelReady").get())
-    }
-
-    @Test fun onlyTheCurrentRenderedSessionMayKeepTheBluetoothControlLoopAlive() {
-        assertFalse(keepControlAlive(0))
-        proofCall("rendered", 0, session)
-        assertTrue(keepControlAlive(0))
-        assertFalse(keepControlAlive(1))
-        proofCall("end", 0, session)
-        assertFalse(keepControlAlive(0))
-        proofCall("activate", 0, session)
-        proofCall("rendered", 0, session)
-        flag("wirelessFailureReported").set(true)
-        assertFalse(keepControlAlive(0))
     }
 
     @Test fun endedSessionCannotUseItsOldRenderedFrame() {
@@ -219,206 +158,12 @@ class WirelessHandoffWatchdogTest {
         verify(bootstrap, never()).close()
     }
 
-    @Test fun hiddenSessionPlayingAudioIsKeptWithItsBluetoothControl() {
-        // #1215: CarPlay hidden (no SurfaceView), music playing, tunnel iAP2 never ready.
-        screenAttached = false
-        sessionStarts()
-        audioReceived()
-        timeout()
-        timeout()
-        assertTrue(flag("wirelessActiveReported").get())
-        assertEquals(0, hotspotCloses)
-        assertSame(session, ReflectionHelpers.getField(controller, "activeSession"))
-        assertEquals(listOf(CarPlayStatus.WirelessActiveFallback), statuses)
-        verify(bootstrap, never()).close()
-        assertTrue(diagnostics.any { it.contains("handoff fallback after iPhone audio while CarPlay is hidden") })
-        assertTrue(keepControlAlive(0))
-        // Opening CarPlay later must not drop the only iAP2 channel of a session already kept.
-        screenAttached = true
-        assertTrue(keepControlAlive(0))
-        assertEquals(0, confirmations)
-    }
-
-    @Test fun hiddenSessionWithoutFramesOrAudioStillFailsAndCleansUp() {
-        screenAttached = false
-        assertFalse(keepControlAlive(0))
-        timeout()
-        assertFalse(flag("wirelessActiveReported").get())
-        assertEquals(1, hotspotCloses)
-        assertTrue(statuses.single() is CarPlayStatus.Failed)
-        verify(bootstrap).close()
-        assertTrue(diagnostics.any {
-            it.contains("handoff found no working session") && it.contains("renderedFrame=false audio=false video=false screenAttached=false")
-        })
-    }
-
-    @Test fun audioBehindAVisibleScreenWithoutAFrameStillFails() {
-        audioReceived()
-        assertFalse(keepControlAlive(0))
-        timeout()
-        assertFalse(flag("wirelessActiveReported").get())
-        assertEquals(1, hotspotCloses)
-        assertTrue(statuses.single() is CarPlayStatus.Failed)
-        verify(bootstrap).close()
-    }
-
-    @Test fun audioCannotKeepASessionThatShowedABlackScreenBeforeCarPlayWasLeft() {
-        // CarPlay open when the session starts, no frame, then the user goes to another app before 45 s.
-        sessionStarts()
-        audioReceived()
-        screenAttached = false
-        assertFalse(keepControlAlive(0))
-        timeout()
-        assertFalse(flag("wirelessActiveReported").get())
-        assertEquals(1, hotspotCloses)
-        assertTrue(statuses.single() is CarPlayStatus.Failed)
-        verify(bootstrap).close()
-        assertTrue(diagnostics.any {
-            it.contains("handoff found no working session") &&
-                it.contains("audio=true video=false screenAttached=false screenAttachedDuringSession=true")
-        })
-    }
-
-    @Test fun aScreenOpenedAndLeftBetweenChecksStillCountsAgainstAudio() {
-        screenAttached = false
-        sessionStarts()
-        audioReceived()
-        screenAttachments++ // CarPlay opened and left again; no check ran while it was on screen
-        timeout()
-        assertFalse(flag("wirelessActiveReported").get())
-        assertTrue(statuses.single() is CarPlayStatus.Failed)
-        assertEquals(1, hotspotCloses)
-    }
-
-    @Test fun aRenderedFrameKeepsTheSessionAfterCarPlayWasLeft() {
-        sessionStarts()
-        proofCall("rendered", 0, session)
-        screenAttached = false
-        timeout()
-        assertEquals(listOf(CarPlayStatus.WirelessActiveFallback), statuses)
-        assertEquals(0, hotspotCloses)
-        verify(bootstrap, never()).close()
-        assertTrue(diagnostics.any { it.contains("handoff fallback after rendered video") })
-    }
-
-    @Test fun audioFromAnEndedSessionCannotKeepTheHandoff() {
-        screenAttached = false
-        audioReceived()
-        session.close()
-        timeout()
-        assertTrue(statuses.single() is CarPlayStatus.Failed)
-        assertEquals(1, hotspotCloses)
-    }
-
-    @Test fun hiddenSessionReceivingVideoIsKeptWithItsBluetoothControl() {
-        // #1215 with the music paused: main-screen video arrives, but CarPlay is hidden and nothing can show it.
-        screenAttached = false
-        sessionStarts()
-        assertFalse(keepControlAlive(0))
-        videoReceived()
-        timeout()
-        timeout()
-        assertTrue(flag("wirelessActiveReported").get())
-        assertEquals(0, hotspotCloses)
-        assertSame(session, ReflectionHelpers.getField(controller, "activeSession"))
-        assertEquals(listOf(CarPlayStatus.WirelessActiveFallback), statuses)
-        verify(bootstrap, never()).close()
-        assertTrue(diagnostics.any { it.contains("handoff fallback after iPhone video while CarPlay is hidden") })
-        assertTrue(keepControlAlive(0))
-        // Opening CarPlay later must not drop the only iAP2 channel of a session already kept.
-        screenAttached = true
-        assertTrue(keepControlAlive(0))
-        assertEquals(0, confirmations)
-    }
-
-    @Test fun audioNamesTheProofWhenTheHiddenSessionReceivedBoth() {
-        screenAttached = false
-        sessionStarts()
-        audioReceived()
-        videoReceived()
-        timeout()
-        assertEquals(listOf(CarPlayStatus.WirelessActiveFallback), statuses)
-        assertTrue(diagnostics.any { it.contains("handoff fallback after iPhone audio while CarPlay is hidden") })
-    }
-
-    @Test fun videoBehindAVisibleScreenWithoutAFrameStillFails() {
-        videoReceived()
-        assertFalse(keepControlAlive(0))
-        timeout()
-        assertFalse(flag("wirelessActiveReported").get())
-        assertEquals(1, hotspotCloses)
-        assertTrue(statuses.single() is CarPlayStatus.Failed)
-        verify(bootstrap).close()
-        assertTrue(diagnostics.any {
-            it.contains("handoff found no working session") &&
-                it.contains("renderedFrame=false audio=false video=true screenAttached=true")
-        })
-    }
-
-    @Test fun videoCannotKeepASessionThatShowedABlackScreenBeforeCarPlayWasLeft() {
-        sessionStarts()
-        videoReceived()
-        screenAttached = false
-        assertFalse(keepControlAlive(0))
-        timeout()
-        assertFalse(flag("wirelessActiveReported").get())
-        assertEquals(1, hotspotCloses)
-        assertTrue(statuses.single() is CarPlayStatus.Failed)
-        verify(bootstrap).close()
-        assertTrue(diagnostics.any {
-            it.contains("handoff found no working session") &&
-                it.contains("audio=false video=true screenAttached=false screenAttachedDuringSession=true")
-        })
-    }
-
-    @Test fun aScreenOpenedAndLeftBetweenChecksStillCountsAgainstVideo() {
-        screenAttached = false
-        sessionStarts()
-        videoReceived()
-        screenAttachments++ // CarPlay opened and left again; no check ran while it was on screen
-        timeout()
-        assertFalse(flag("wirelessActiveReported").get())
-        assertTrue(statuses.single() is CarPlayStatus.Failed)
-        assertEquals(1, hotspotCloses)
-    }
-
-    @Test fun videoFromAnEndedSessionCannotKeepTheHandoff() {
-        screenAttached = false
-        videoReceived()
-        session.close()
-        timeout()
-        assertTrue(statuses.single() is CarPlayStatus.Failed)
-        assertEquals(1, hotspotCloses)
-    }
-
-    private fun videoReceived() = ReflectionHelpers.setField(session, "mainVideoReceived", true)
-    private fun audioReceived() = ReflectionHelpers.setField(session, "audioReceived", true)
-    /** What the controller notes when the session starts (onSessionActive). */
-    private fun sessionStarts() {
-        controller.javaClass.getDeclaredMethod("observeWirelessScreen", Int::class.javaPrimitiveType, AirPlaySession::class.java)
-            .apply { isAccessible = true }.invoke(controller, 0, session)
-    }
-
     private fun timeout() {
         controller.javaClass.getDeclaredMethod("handleWirelessHandoffTimeout", Int::class.javaPrimitiveType)
             .apply { isAccessible = true }.invoke(controller, 0)
         shadowOf(Looper.getMainLooper()).idle()
     }
     private fun flag(name: String): AtomicBoolean = ReflectionHelpers.getField(controller, name)
-    private fun tunnelReady(generation: Int) {
-        controller.javaClass.getDeclaredMethod("onWirelessTunnelReady", Int::class.javaPrimitiveType)
-            .apply { isAccessible = true }.invoke(controller, generation)
-    }
-    private fun keepControlAlive(generation: Int): Boolean =
-        controller.javaClass.getDeclaredMethod("keepBluetoothControlAlive", Int::class.javaPrimitiveType)
-            .apply { isAccessible = true }.invoke(controller, generation) as Boolean
-    private fun awaitHandoff() {
-        for (thread in Thread.getAllStackTraces().keys.filter { it.name == "xcertplay-wireless-handoff" }) {
-            thread.join(2_000)
-            assertFalse("Handoff worker did not finish", thread.isAlive)
-        }
-        shadowOf(Looper.getMainLooper()).idle()
-    }
     private fun proofCall(name: String, vararg args: Any) {
         proof.javaClass.declaredMethods.single { it.name == name }.apply { isAccessible = true }.invoke(proof, *args)
     }

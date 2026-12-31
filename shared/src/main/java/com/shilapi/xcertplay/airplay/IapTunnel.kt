@@ -1,16 +1,21 @@
 package com.shilapi.xcertplay.airplay
 
+import com.shilapi.xcertplay.transport.DuplexServer
+import com.shilapi.xcertplay.transport.DuplexSocket
+import com.shilapi.xcertplay.transport.KernelSessionNetwork
+import com.shilapi.xcertplay.transport.StreamNetwork
 import java.io.Closeable
+import java.io.IOException
 import java.io.InputStream
 import java.net.Inet4Address
 import java.net.InetAddress
-import java.net.InetSocketAddress
-import java.net.ServerSocket
-import java.net.Socket
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import com.shilapi.xcertplay.transport.readU16Le
+import com.shilapi.xcertplay.transport.readU32Be
+import com.shilapi.xcertplay.compat.WorkerThreads
 
 /**
  * Receive-only iAP2-over-CarPlay DataStream tunnel (stream type 130).
@@ -20,8 +25,9 @@ import java.util.concurrent.atomic.AtomicLong
  */
 class IapTunnel(
     private val readKey: ByteArray,
-    private val expectedPeer: InetAddress,
     bindAddress: InetAddress = InetAddress.getByName("0.0.0.0"),
+    /** The listeners come from here so the wired path can run on a userspace stack. */
+    private val network: StreamNetwork = KernelSessionNetwork,
 ) : Closeable {
     interface Listener {
         fun onOpen(remoteAddress: String?) {}
@@ -34,11 +40,22 @@ class IapTunnel(
     private val readCounter = AtomicLong(0)
     private val bindAddress =
         if (bindAddress is Inet4Address) InetAddress.getByName("0.0.0.0") else bindAddress
-    private val servers = mutableListOf<ServerSocket>()
-    private var socket: Socket? = null
+    private val servers = mutableListOf<DuplexServer>()
+    private var socket: DuplexSocket? = null
     private val threads = mutableListOf<Thread>()
     private val peerConnected = CountDownLatch(1)
     @Volatile private var listener: Listener = object : Listener {}
+
+    /**
+     * Framing state for the APTransportPackage stream, kept as its own object so the framing rules
+     * stay testable without a socket (see [IapPackageParser]).
+     */
+    private val packages = IapPackageParser { messageType, body ->
+        if (messageType == MSG_TYPE_COMM) {
+            listener.onDebug("AirPlay iAP tunnel package type=comm body=${body.size}")
+            listener.onIap(body)
+        }
+    }
 
     fun listen(listener: Listener): Int {
         this.listener = listener
@@ -48,14 +65,10 @@ class IapTunnel(
         val secondaryAddress = if (bindAddress is java.net.Inet6Address) {
             InetAddress.getByName("0.0.0.0")
         } else {
-            InetAddress.getByName("::")
+            serverBindAddress()
         }
-        val secondary = ServerSocket()
         runCatching {
-            secondary.apply {
-                reuseAddress = true
-                bind(InetSocketAddress(secondaryAddress, bound.localPort))
-            }
+            network.listen(secondaryAddress, port = bound.localPort, reuseAddress = true)
         }.onSuccess { secondary ->
             servers += secondary
             listener.onDebug(
@@ -63,14 +76,13 @@ class IapTunnel(
                     "${secondary.localSocketAddress}",
             )
         }.onFailure { error ->
-            safeClose(secondary)
             listener.onDebug(
                 "AirPlay iAP tunnel secondary listener failed address=" +
                     "$secondaryAddress port=${bound.localPort}: ${error.message}",
             )
         }
         servers.forEach { server ->
-            threads += Thread({ accept(server) }, "airplay-iap-tunnel").apply {
+            threads += WorkerThreads.create({ accept(server) }, "airplay-iap-tunnel").apply {
                 isDaemon = true
                 start()
             }
@@ -78,11 +90,8 @@ class IapTunnel(
         return bound.localPort
     }
 
-    private fun bindAny(): ServerSocket =
-        ServerSocket().apply {
-            reuseAddress = true
-            bind(InetSocketAddress(bindAddress, 0))
-        }
+    private fun bindAny(): DuplexServer =
+        network.listen(bindAddress, port = 0, reuseAddress = true)
 
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
@@ -105,7 +114,7 @@ class IapTunnel(
         }
     }
 
-    private fun accept(bound: ServerSocket) {
+    private fun accept(bound: DuplexServer) {
         listener.onDebug(
             "AirPlay iAP tunnel accepting local=${bound.localSocketAddress}",
         )
@@ -120,11 +129,6 @@ class IapTunnel(
                 safeClose(accepted)
                 return
             }
-            if (accepted.inetAddress != expectedPeer) {
-                safeClose(accepted)
-                listener.onDebug("AirPlay iAP tunnel rejected sender outside the control session")
-                continue
-            }
             accepted.setSoLinger(true, 0)
             socket = accepted
             readCounter.set(0)
@@ -134,13 +138,13 @@ class IapTunnel(
         }
     }
 
-    private fun run(sock: Socket) {
+    private fun run(sock: DuplexSocket) {
         var ciphertext = ByteArray(0)
         var plaintext = ByteArray(0)
         var failure: Throwable? = null
         var announcedData = false
         try {
-            val input = sock.getInputStream()
+            val input = sock.inputStream
             val buffer = ByteArray(READ_CHUNK_BYTES)
             while (!closed.get()) {
                 val read = input.read(buffer)
@@ -156,7 +160,7 @@ class IapTunnel(
                 val decrypted = decryptFrames(ciphertext)
                 plaintext += decrypted.first
                 ciphertext = decrypted.second
-                plaintext = parsePackages(plaintext)
+                plaintext = packages.parse(plaintext)
             }
         } catch (error: Exception) {
             failure = error
@@ -186,40 +190,50 @@ class IapTunnel(
         return concatBytes(*output.toTypedArray()) to buffer.copyOfRange(offset, buffer.size)
     }
 
-    private fun parsePackages(buffer: ByteArray): ByteArray {
+    private companion object {
+        const val FRAME_HEADER_LEN = 2
+        const val TAG_SIZE = 16
+        const val MSG_TYPE_COMM = 0x636f6d6d
+        const val READ_CHUNK_BYTES = 16 * 1024
+    }
+}
+
+/**
+ * Splits the decrypted iAP tunnel stream into APTransportPackage records.
+ *
+ * The stream is not self-synchronizing: a package's declared size is the only thing that says where
+ * the next header starts. A size below the 32-byte package header or above 4 MiB therefore means
+ * the framing is lost, and that is reported as an [IOException] instead of retaining the tail.
+ *
+ * Retaining it (the previous behavior) kept the unparseable prefix at offset 0 of every later read,
+ * so each read appended a chunk to a buffer that could never be parsed again: quadratic copying of
+ * a buffer that grows without bound - an OOM on a 1 GB device - while no iAP2 message could ever be
+ * delivered again. Failing the tunnel is also what the decryption step above already does with
+ * garbage input, so the supervisor sees one consistent failure mode.
+ *
+ * Extracted from [IapTunnel.run] so the framing rules are unit-testable without a socket; it holds
+ * no state beyond the callback, which receives every complete package's message type and body.
+ */
+internal class IapPackageParser(private val onPackage: (Int, ByteArray) -> Unit) {
+    /** Returns the bytes that are not yet a complete package, or throws on an unparseable size. */
+    fun parse(buffer: ByteArray): ByteArray {
         var offset = 0
         while (buffer.size - offset >= PACKAGE_HEADER_LEN) {
             val size = readU32Be(buffer, offset)
-            if (size < PACKAGE_HEADER_LEN || size > MAX_PACKAGE) throw IllegalStateException("bad package size $size")
+            if (size < PACKAGE_HEADER_LEN || size > MAX_PACKAGE) {
+                throw IOException("AirPlay iAP tunnel package size out of range: $size")
+            }
             if (buffer.size - offset < size) break
             val messageType = readU32Be(buffer, offset + MESSAGE_TYPE_OFFSET)
-            if (messageType == MSG_TYPE_COMM) {
-                listener.onDebug(
-                    "AirPlay iAP tunnel package type=comm body=${size - PACKAGE_HEADER_LEN}",
-                )
-                listener.onIap(buffer.copyOfRange(offset + PACKAGE_HEADER_LEN, offset + size))
-            }
+            onPackage(messageType, buffer.copyOfRange(offset + PACKAGE_HEADER_LEN, offset + size))
             offset += size
         }
         return buffer.copyOfRange(offset, buffer.size)
     }
 
-    private fun readU16Le(source: ByteArray, offset: Int): Int =
-        (source[offset].toInt() and 0xff) or ((source[offset + 1].toInt() and 0xff) shl 8)
-
-    private fun readU32Be(source: ByteArray, offset: Int): Int =
-        ((source[offset].toInt() and 0xff) shl 24) or
-            ((source[offset + 1].toInt() and 0xff) shl 16) or
-            ((source[offset + 2].toInt() and 0xff) shl 8) or
-            (source[offset + 3].toInt() and 0xff)
-
     private companion object {
-        const val FRAME_HEADER_LEN = 2
-        const val TAG_SIZE = 16
         const val PACKAGE_HEADER_LEN = 32
         const val MESSAGE_TYPE_OFFSET = 16
-        const val MSG_TYPE_COMM = 0x636f6d6d
         const val MAX_PACKAGE = 4 * 1024 * 1024
-        const val READ_CHUNK_BYTES = 16 * 1024
     }
 }

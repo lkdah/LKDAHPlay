@@ -17,37 +17,22 @@ class AudioBufferProgressTest {
         assertFalse(buffer.shouldRebuffer(true, true, true, true, 1000, 0))
     }
 
-    @Test fun musicRebuffersOnceResidualAudioFallsBackWithinTheFloor() {
+    /**
+     * Upstream `f5452c5`: the recovery condition is a *floor*, not "exactly empty", so a track that
+     * starved with a little PCM still in it re-arms its prebuffer (and the renderer then counts that
+     * residual toward the restart threshold).
+     */
+    @Test fun residualAudioUpToTheFloorStillRebuffers() {
         val buffer = AudioBufferProgress(4)
-        buffer.written(8000)
-        assertEquals(0, buffer.queuedBytes(2000))
-        buffer.written(1200)
-        assertFalse(buffer.shouldRebuffer(true, true, true, true, 2090, 600))
-        assertFalse(buffer.shouldRebuffer(true, true, true, true, 2140, 600))
-        assertTrue(buffer.shouldRebuffer(true, true, true, true, 2160, 600))
-    }
-
-    @Test fun musicKeepsPlayingWhileResidualAudioStaysAboveTheFloor() {
-        val buffer = AudioBufferProgress(4)
-        buffer.written(8000)
-        assertEquals(0, buffer.queuedBytes(2000))
-        buffer.written(1200)
-        assertFalse(buffer.shouldRebuffer(true, true, true, true, 2000, 600))
-        assertFalse(buffer.shouldRebuffer(true, true, true, true, 2100, 600))
-    }
-
-    @Test fun theFloorAloneDoesNotRebufferWithoutUnderrunMediaPlaybackOrAnEmptyQueue() {
-        val buffer = AudioBufferProgress(4)
-        buffer.written(800)
-        assertFalse(buffer.shouldRebuffer(false, true, true, true, 1900, 600))
-        assertFalse(buffer.shouldRebuffer(true, false, true, true, 1900, 600))
-        assertFalse(buffer.shouldRebuffer(true, true, false, true, 1900, 600))
-        assertFalse(buffer.shouldRebuffer(true, true, true, false, 1900, 600))
+        buffer.written(4400)
+        assertEquals(400, buffer.queuedBytes(1000))
+        assertTrue(buffer.shouldRebuffer(true, true, true, true, 1000, 500))
+        assertFalse(buffer.shouldRebuffer(true, true, true, true, 1000, 399))
     }
 
     @Test fun doesNotAddRebufferDelayToCallsOrSpeech() {
         val buffer = AudioBufferProgress(2)
-        assertFalse(buffer.shouldRebuffer(false, true, true, true, 0, 600))
+        assertFalse(buffer.shouldRebuffer(false, true, true, true, 0, 0))
     }
 
     @Test fun unsignedPlaybackHeadWrapKeepsQueuedAudio() {

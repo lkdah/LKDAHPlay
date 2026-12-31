@@ -197,8 +197,19 @@ class UsbMuxIssue100RegressionTest {
         } catch (error: InvocationTargetException) { throw error.targetException }
     }
 
-    private fun remainder(host: Iap2UsbMuxHost): ByteArray =
-        ReflectionHelpers.getField(frameBuffer(host), "bytes")
+    /**
+     * The bytes still waiting to be framed. [UsbMuxFrameBuffer] now keeps them as a live window
+     * (`[start, end)`) inside a reused backing array, so the remainder is that window rather than the
+     * whole array; the invariant these tests assert - only the untouched trailing bytes survive - is
+     * unchanged.
+     */
+    private fun remainder(host: Iap2UsbMuxHost): ByteArray {
+        val buffer = frameBuffer(host)
+        val bytes: ByteArray = ReflectionHelpers.getField(buffer, "bytes")
+        val start: Int = ReflectionHelpers.getField(buffer, "start")
+        val end: Int = ReflectionHelpers.getField(buffer, "end")
+        return bytes.copyOfRange(start, end)
+    }
     private fun frameBuffer(host: Iap2UsbMuxHost): UsbMuxFrameBuffer =
         ReflectionHelpers.getField(host, "receiveFrames")
     private fun frameLength(frame: Any?): Int = ReflectionHelpers.getField(frame!!, "length")
@@ -247,10 +258,11 @@ class EvidenceUsbConnectionShadow {
         UsbEvidenceReplay.writes.add(buffer.copyOf(length))
         return length
     }
-    @Implementation fun requestWait(timeoutMillis: Long): UsbRequest {
+    @Implementation fun requestWait(timeoutMillis: Long): UsbRequest = requestWait()
+    @Implementation fun requestWait(): UsbRequest {
         if (UsbEvidenceReplay.cancelled) return UsbEvidenceReplay.request!!
         val bytes = UsbEvidenceReplay.transfers.pollFirst() ?: run {
-            Thread.sleep(timeoutMillis.coerceAtMost(50))
+            Thread.sleep(50)
             UsbEvidenceReplay.timedOutReads++
             throw TimeoutException()
         }
@@ -271,6 +283,7 @@ class EvidenceUsbRequestShadow {
         UsbEvidenceReplay.cancelled = false
         return true
     }
+    @Implementation fun queue(buffer: ByteBuffer, length: Int): Boolean = queue(buffer)
     @Implementation fun cancel(): Boolean { UsbEvidenceReplay.cancelled = true; return true }
     @Implementation fun close() = Unit
 }

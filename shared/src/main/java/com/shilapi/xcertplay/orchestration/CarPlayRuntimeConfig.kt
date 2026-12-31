@@ -12,15 +12,13 @@ enum class CarPlayTransport {
 }
 
 enum class MfiTarget {
+    /** Software identity: the MFi certificate and key are read from the app's private storage. */
     LOCAL,
-    USB_CH341,
-    I2C,
     REMOTE,
 }
 
 enum class WirelessHotspotMode {
     WIFI_P2P,
-    LOCAL_ONLY_HOTSPOT,
     MANUAL,
     EXISTING_WIFI,
 }
@@ -39,21 +37,18 @@ enum class ManualHotspotSecurity {
 }
 
 /**
- * Deployment-owned constants for one head unit. There are deliberately no built-in Apple or
- * CH341 product IDs: the physical devices attached to the target must be identified first.
+ * Deployment-owned constants for one head unit. There are deliberately no built-in Apple product
+ * IDs: the physical devices attached to the target must be identified first.
  */
 class CarPlayRuntimeConfig(
     val iphoneDevices: List<UsbDeviceId> = emptyList(),
-    val mfiTarget: MfiTarget = MfiTarget.USB_CH341,
-    val ch341Devices: List<UsbDeviceId> = emptyList(),
-    val ch341MfiResetGpio: Int? = null,
-    val linuxI2cPath: String? = null,
+    val mfiTarget: MfiTarget = MfiTarget.LOCAL,
     val remoteMfiServer: String? = null,
     val remoteMfiToken: String? = null,
     val hostMac: ByteArray = DEFAULT_HOST_MAC,
     val linkLocal: String = "fe80::2",
     val identification: Iap2IdentificationConfig,
-    val availableCurrentMilliAmps: Int = DEFAULT_AVAILABLE_CURRENT_MILLI_AMPS,
+    val availableCurrentMilliAmps: Int = 2400,
     val label: String = "xcertplay",
     val hostName: String = "xcertplay",
     val transport: CarPlayTransport = CarPlayTransport.WIRED,
@@ -63,21 +58,11 @@ class CarPlayRuntimeConfig(
     val manualHotspotBand: ManualHotspotBand = ManualHotspotBand.AUTO,
     val manualHotspotChannel: Int = 0,
     val manualHotspotSecurity: ManualHotspotSecurity = ManualHotspotSecurity.WPA2,
-    /** Interface override for head units that keep their hotspot off the Wi-Fi tether list (#573). */
-    val manualHotspotInterface: String? = null,
     val wirelessBluetoothDeviceAddress: String? = null,
-    /**
-     * Wireless StartSession offers the iPhone every address that has a listener, not only the
-     * published family. Off unless the driver opts in: how an iPhone chooses among several
-     * addresses is not confirmed on a car, and the IPv4/IPv6 flip relies on it seeing one family.
-     */
-    val offerAllWirelessAddresses: Boolean = false,
     val locationReportingEnabled: Boolean = false,
     val wifiP2pPreferredChannel: Int = WifiP2pChannels.AUTO,
     val existingWifiSsid: String = "",
     val existingWifiPassphrase: String = "",
-    /** Interface override for units whose station LAN runs on an interface Android does not report as Wi-Fi, e.g. a USB NIC on eth1. */
-    val existingWifiInterface: String? = null,
 ) {
     init {
         require(iphoneDevices.all { it.vendorId == APPLE_VENDOR_ID }) {
@@ -90,17 +75,8 @@ class CarPlayRuntimeConfig(
         }
         require(label.isNotBlank()) { "label must not be blank" }
         require(hostName.isNotBlank()) { "hostName must not be blank" }
-        require(mfiTarget != MfiTarget.USB_CH341 || ch341Devices.isNotEmpty()) {
-            "CH341 devices must be configured for the USB/CH341 MFi target"
-        }
-        require(mfiTarget != MfiTarget.I2C || !linuxI2cPath.isNullOrBlank()) {
-            "A Linux I2C path must be configured for the I2C MFi target"
-        }
         require(mfiTarget != MfiTarget.REMOTE || !remoteMfiServer.isNullOrBlank()) {
             "A server address must be configured for the remote MFi target"
-        }
-        require(ch341MfiResetGpio == null || ch341MfiResetGpio in 0..5) {
-            "CH341 MFi reset GPIO must be D0..D5"
         }
         require(remoteMfiServer?.contains('\u0000') != true) {
             "Remote MFi server must not contain U+0000"
@@ -159,8 +135,6 @@ class CarPlayRuntimeConfig(
 
     companion object {
         const val APPLE_VENDOR_ID = 0x05ac
-        /** The wired iAP2 charging offer; the iPhone may draw up to this much from the car's USB port. */
-        const val DEFAULT_AVAILABLE_CURRENT_MILLI_AMPS = 2400
         val DEFAULT_HOST_MAC = byteArrayOf(0x02, 0x00, 0x00, 0x00, 0x00, 0x02)
         private fun isLinkLocalIpv6(value: String): Boolean {
             if (value.contains('%') || '\u0000' in value || !value.contains(':')) return false

@@ -1,6 +1,5 @@
 package com.shilapi.xcertplay.transport
 
-import android.os.Build
 import java.nio.ByteBuffer
 
 internal data class UsbReadQueueResult(val queued: Boolean, val firstBytes: Int, val fallbackBytes: Int? = null)
@@ -74,14 +73,12 @@ internal class UsbReadQueuePolicy(private val queueCeiling: Int? = null) {
         private const val COMPATIBILITY_BYTES = USBFS_BULK_URB_CEILING_BYTES
         private const val MIN_COMPATIBILITY_BYTES = 2 * 1024
 
-        fun forCurrentPlatform(): UsbReadQueuePolicy = UsbReadQueuePolicy(
-            // Android 7 uses queue(ByteBuffer, Int); Android 9 removed the new queue's bound.
-            // Only API 26/27 require a ceiling before queueing, rather than a retry on false.
-            if (Build.VERSION.SDK_INT in Build.VERSION_CODES.O until Build.VERSION_CODES.P) {
-                USBFS_BULK_URB_CEILING_BYTES
-            } else {
-                null
-            },
-        )
+        /**
+         * CS11: the read path uses the deprecated `queue(ByteBuffer, Int)` and a queue above the
+         * usbfs single-URB ceiling is refused rather than returning false, which would keep a
+         * 64 KiB USBMUX read from ever reaching the halving ladder.
+         */
+        fun forCurrentPlatform(): UsbReadQueuePolicy =
+            UsbReadQueuePolicy(USBFS_BULK_URB_CEILING_BYTES)
     }
 }

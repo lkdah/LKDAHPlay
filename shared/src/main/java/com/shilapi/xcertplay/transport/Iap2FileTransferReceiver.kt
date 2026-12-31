@@ -11,9 +11,27 @@ data class Iap2ArtworkTransfer(val id: Int, val bytes: ByteArray)
  * Datagram byte 0 is the transfer id. Byte 1 contains First/Last flags and a low-nibble opcode:
  * Data(0), Start(1), Cancel(2), Setup(4), or Success(5). Version-2 Setup carries an eight-byte
  * big-endian size followed by a two-byte file type. Only NowPlayingArtworkData is accepted.
+ *
+ * File transfers carry their own quota so a burst of large transfers can never crowd out the
+ * session-10 control traffic: [maximumPendingTransfers] and [maximumPendingTransferBytes] are
+ * upstream's own file-transfer limits (32 queued payloads and 256 KiB of queued payload bytes,
+ * versus 64 / 1 MiB for control), and an over-quota setup is *dropped*, as upstream does, rather
+ * than answered or turned into a link failure.  This receiver has no payload queue - the link
+ * worker hands every session-12 datagram straight to [accept] - so the bounded resource here is
+ * the reassembly state of transfers that are still incomplete.
+ *
+ * One deviation is deliberate: upstream only ever held whole datagrams, while this receiver holds
+ * a whole file, so a lone pending transfer is exempt from the byte budget and is bounded by
+ * [maximumArtworkBytes] alone.  Applying 256 KiB to a single artwork would drop every cover larger
+ * than 256 KiB, which this pipeline can carry today (the downstream artwork queue budgets 8 MiB of
+ * compressed covers).  A second concurrent transfer, however, must fit the 256 KiB budget, so at
+ * most one oversized transfer can exist at a time and the remaining backlog stays at upstream's
+ * limit.
  */
 class Iap2FileTransferReceiver(
     private val maximumArtworkBytes: Int = DEFAULT_MAXIMUM_ARTWORK_BYTES,
+    private val maximumPendingTransfers: Int = DEFAULT_MAXIMUM_PENDING_TRANSFERS,
+    private val maximumPendingTransferBytes: Int = DEFAULT_MAXIMUM_PENDING_TRANSFER_BYTES,
 ) {
     data class Outcome(
         val replies: List<ByteArray> = emptyList(),
@@ -22,19 +40,15 @@ class Iap2FileTransferReceiver(
 
     private data class Pending(
         val expectedBytes: Int,
-        // Grow with real DATA only. Pre-sizing to expectedBytes would let a 12-byte Setup
-        // datagram allocate up to maximumArtworkBytes before a single payload byte arrives.
-        val output: ByteArrayOutputStream = ByteArrayOutputStream(),
+        val output: ByteArrayOutputStream = ByteArrayOutputStream(expectedBytes),
     )
 
     private val pending = LinkedHashMap<Int, Pending>()
 
-    // Aggregate cap across all pending ids so several half-open transfers cannot each grow to
-    // maximumArtworkBytes. Equals a single full-size transfer, so that normal path still fits.
-    private val maximumTotalBufferedBytes = maximumArtworkBytes.toLong()
-
     init {
         require(maximumArtworkBytes > 0)
+        require(maximumPendingTransfers > 0)
+        require(maximumPendingTransferBytes > 0)
     }
 
     @Synchronized
@@ -60,7 +74,7 @@ class Iap2FileTransferReceiver(
         pending.remove(id)
         if (datagram.size < VERSION_2_SETUP_BYTES) return Outcome(replies = listOf(cancel(id)))
         val size = readU64(datagram, SIZE_OFFSET)
-        val type = readU16(datagram, FILE_TYPE_OFFSET)
+        val type = readU16Be(datagram, FILE_TYPE_OFFSET)
         if (type != NOW_PLAYING_ARTWORK_TYPE) return Outcome(replies = listOf(cancel(id)))
         if (size < 0 || size > maximumArtworkBytes) return rejected(id)
         if (size == 0L) {
@@ -69,21 +83,43 @@ class Iap2FileTransferReceiver(
                 completed = Iap2ArtworkTransfer(id, ByteArray(0)),
             )
         }
+        if (!admitsTransfer(size.toInt())) {
+            // Upstream flushed its whole file-transfer queue when the new payload did not fit and
+            // dropped that payload too, without replying and without failing the link; abandoning
+            // every incomplete transfer reproduces that. Sender cancels, aborts and clear() release
+            // the same state, so the quota is recovered as soon as a transfer stops being pending.
+            pending.clear()
+            return Outcome()
+        }
         pending[id] = Pending(size.toInt())
-        while (pending.size > MAXIMUM_PENDING_TRANSFERS) pending.remove(pending.keys.first())
         return Outcome(replies = listOf(start(id)))
+    }
+
+    /**
+     * Upstream admitted a file payload only while fewer than 32 payloads and at most 256 KiB of
+     * them were queued. A lone transfer is exempt from the byte budget because a whole file is
+     * reassembled here where upstream queued single datagrams; see the class documentation.
+     */
+    private fun admitsTransfer(size: Int): Boolean {
+        if (pending.size >= maximumPendingTransfers) return false
+        if (pending.isEmpty()) return true
+        var queuedBytes = 0
+        for (transfer in pending.values) queuedBytes += transfer.expectedBytes
+        return size <= maximumPendingTransferBytes - queuedBytes
     }
 
     private fun data(id: Int, flags: Int, datagram: ByteArray): Outcome {
         val transfer = pending[id] ?: return Outcome()
-        val count = datagram.size - HEADER_BYTES
-        if (count > transfer.expectedBytes - transfer.output.size()) {
+        // Defence in depth: the entry point already refuses a frame shorter than the header, but
+        // `count` below is derived by subtraction and a future caller must not be able to hand
+        // `write` a negative length (which is a silent no-op in the userspace stream and an
+        // exception on the kernel one).
+        if (datagram.size < HEADER_BYTES) {
             pending.remove(id)
             return rejected(id)
         }
-        // Bound the aggregate buffer across every pending id so many half-open transfers cannot
-        // each accumulate up to maximumArtworkBytes. A single full-size transfer still fits.
-        if (pending.values.sumOf { it.output.size().toLong() } + count > maximumTotalBufferedBytes) {
+        val count = datagram.size - HEADER_BYTES
+        if (count > transfer.expectedBytes - transfer.output.size()) {
             pending.remove(id)
             return rejected(id)
         }
@@ -118,9 +154,6 @@ class Iap2FileTransferReceiver(
         return value
     }
 
-    private fun readU16(bytes: ByteArray, offset: Int): Int =
-        ((bytes[offset].toInt() and 0xff) shl 8) or (bytes[offset + 1].toInt() and 0xff)
-
     companion object {
         private const val HEADER_BYTES = 2
         private const val SIZE_OFFSET = 2
@@ -134,7 +167,12 @@ class Iap2FileTransferReceiver(
         private const val OPCODE_SETUP = 4
         private const val OPCODE_SUCCESS = 5
         private const val NOW_PLAYING_ARTWORK_TYPE = 2
-        private const val MAXIMUM_PENDING_TRANSFERS = 4
+
+        /** Upstream's file-transfer quota: 32 queued files, against 64 queued control payloads. */
+        const val DEFAULT_MAXIMUM_PENDING_TRANSFERS = 32
+
+        /** Upstream's file-transfer quota: 256 KiB of queued file bytes, against 1 MiB of control. */
+        const val DEFAULT_MAXIMUM_PENDING_TRANSFER_BYTES = 256 * 1024
         const val DEFAULT_MAXIMUM_ARTWORK_BYTES = 2 * 1024 * 1024
     }
 }

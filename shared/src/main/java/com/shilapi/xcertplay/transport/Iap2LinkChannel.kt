@@ -3,6 +3,7 @@ package com.shilapi.xcertplay.transport
 import java.io.IOException
 import java.util.ArrayDeque
 import kotlin.math.min
+import com.shilapi.xcertplay.compat.WorkerThreads
 
 /**
  * Blocking facade for an iAP2 link over a caller-supplied byte stream.
@@ -38,7 +39,7 @@ class Iap2LinkChannel private constructor(
     private var terminalFailure: Throwable? = null
     private var streamCloseStarted = false
 
-    private val worker = Thread(::runPump, "xcertplay-iap2-link").apply {
+    private val worker = WorkerThreads.create(::runPump, "xcertplay-iap2-link").apply {
         isDaemon = true
     }
 
@@ -355,8 +356,7 @@ class Iap2LinkChannel private constructor(
         private const val MAX_WAIT_MILLIS = Long.MAX_VALUE / NANOS_PER_MILLISECOND
         private const val MAX_PENDING_COMMANDS = 64
         private const val MAX_PENDING_COMMAND_BYTES = 1_048_576
-        // A burst the iPhone held back (route updates after a Wi-Fi stall) arrives as hundreds of small messages at once.
-        private const val MAX_PENDING_CONTROLS = 1_024
+        private const val MAX_PENDING_CONTROLS = 64
         private const val MAX_PENDING_CONTROL_BYTES = 1_048_576
 
         private val WIRED_LINK_CONFIG = Iap2LinkConfig(

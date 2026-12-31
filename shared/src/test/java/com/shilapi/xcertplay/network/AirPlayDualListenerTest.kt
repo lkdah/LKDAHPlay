@@ -10,7 +10,7 @@ class AirPlayDualListenerTest {
     private val addresses = listOf(InetAddress.getByName("::1"), InetAddress.getByName("127.0.0.1"))
 
     @Test fun acceptsBothFamiliesOnTheSamePort() {
-        val servers = AirPlayPortSelector.bindAll(addresses, 0).servers
+        val servers = AirPlayPortSelector.bindAll(addresses, 0)
         try {
             val port = servers.first().localPort
             assertEquals(listOf(port, port), servers.map { it.localPort })
@@ -18,7 +18,7 @@ class AirPlayDualListenerTest {
                 server.soTimeout = 1000
                 Socket(addresses[index], port).use { client ->
                     server.accept().use { peer ->
-                        assertEquals(addresses[index], peer.inetAddress)
+                        assertEquals(addresses[index], peer.remoteSocketAddress?.address)
                         assertTrue(client.isConnected)
                     }
                 }
@@ -28,7 +28,7 @@ class AirPlayDualListenerTest {
 
     @Test fun collisionOnSecondFamilyClosesPartialBindAndFallsBackTogether() {
         ServerSocket(0, 50, addresses[1]).use { busy ->
-            val servers = AirPlayPortSelector.bindAll(addresses, busy.localPort, emptyList()).servers
+            val servers = AirPlayPortSelector.bindAll(addresses, busy.localPort, emptyList())
             try {
                 assertEquals(1, servers.map { it.localPort }.distinct().size)
                 assertNotEquals(busy.localPort, servers.first().localPort)

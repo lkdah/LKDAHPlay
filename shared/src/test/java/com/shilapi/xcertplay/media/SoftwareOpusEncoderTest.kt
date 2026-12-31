@@ -1,8 +1,8 @@
 package com.shilapi.xcertplay.media
 
-import org.concentus.OpusApplication
 import org.concentus.OpusDecoder
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
@@ -24,52 +24,13 @@ class SoftwareOpusEncoderTest {
             assertTrue(packet.isNotEmpty())
             assertEquals("one frame per packet", 0, packet[0].toInt() and 0x03)
             val pcm = ShortArray(SoftwareOpusEncoder.FRAME_SAMPLES)
-            assertEquals(SoftwareOpusEncoder.FRAME_SAMPLES, decoder.decode(packet, 0, packet.size, pcm, 0, pcm.size, false))
+            assertEquals(
+                SoftwareOpusEncoder.FRAME_SAMPLES,
+                decoder.decode(packet, 0, packet.size, pcm, 0, pcm.size, false),
+            )
         }
         encoder.close()
         assertTrue(encoder.encode(toneFrame(0)).isEmpty())
-    }
-
-    // #865: a failed Concentus check is an AssertionError, which ended the microphone thread and DiPlay.
-    @Test
-    fun aFailedEncoderCheckCostsOneFrameAndTheNextStartsClean() {
-        val errors = mutableListOf<Throwable>()
-        var resets = 0
-        val encoder = SoftwareOpusEncoder(
-            bitrate = 48_000,
-            onError = { _, error -> errors += error },
-            create = {
-                object : org.concentus.OpusEncoder(SoftwareOpusEncoder.SAMPLE_RATE, SoftwareOpusEncoder.CHANNELS,
-                    OpusApplication.OPUS_APPLICATION_VOIP) {
-                    var frames = 0
-
-                    override fun encode(pcm: ByteArray, pcmOffset: Int, frameSize: Int, out: ByteArray,
-                        outOffset: Int, maxBytes: Int): Int {
-                        if (frames++ == 1) throw AssertionError()
-                        return super.encode(pcm, pcmOffset, frameSize, out, outOffset, maxBytes)
-                    }
-
-                    override fun resetState() {
-                        resets++
-                        super.resetState()
-                    }
-                }
-            },
-        )
-        val decoder = OpusDecoder(48_000, 1)
-        assertEquals(1, encoder.encode(toneFrame(0)).size)
-        val resetsBefore = resets
-
-        assertTrue(encoder.encode(toneFrame(1)).isEmpty())
-        assertTrue(errors.single() is AssertionError)
-        assertEquals(resetsBefore + 1, resets)
-        assertTrue(encoder.available)
-
-        repeat(5) { index ->
-            val packet = encoder.encode(toneFrame(index + 2)).single()
-            val pcm = ShortArray(SoftwareOpusEncoder.FRAME_SAMPLES)
-            assertEquals(SoftwareOpusEncoder.FRAME_SAMPLES, decoder.decode(packet, 0, packet.size, pcm, 0, pcm.size, false))
-        }
     }
 
     @Test
@@ -79,18 +40,102 @@ class SoftwareOpusEncoderTest {
     }
 
     @Test
+    fun unsupportedComplexityLeavesTheEncoderUnavailableInsteadOfThrowing() {
+        // Concentus rejects complexity 11, and the OpusEncoderSupport probe builds the encoder
+        // before it knows whether the parameters are accepted.
+        val reported = mutableListOf<String>()
+        val encoder = SoftwareOpusEncoder(
+            bitrate = 48_000,
+            complexity = 11,
+            onError = { message, _ -> reported.add(message) },
+        )
+        assertFalse(encoder.available)
+        assertTrue(encoder.encode(ByteArray(SoftwareOpusEncoder.FRAME_BYTES)).isEmpty())
+        assertEquals(listOf("software Opus encoder unavailable"), reported)
+        encoder.close()
+    }
+
+    @Test
+    fun reportsTheSoftwareImplementationNameAndRunsOnTheJvmWithoutAndroid() {
+        val encoder = SoftwareOpusEncoder(bitrate = 48_000)
+        assertEquals("software", encoder.implementation)
+        encoder.close()
+        assertFalse(encoder.available)
+    }
+
+    @Test
     fun platformEncoderIsPreferredAndSoftwareIsTheFallback() {
         val platform = FakeEncoder(available = true)
-        assertSame(platform, MicrophoneOpusEncoders.create(48_000, platform = { platform }, software = { error("unused") }))
-
-        val missing = FakeEncoder(available = false)
         val software = FakeEncoder(available = true)
-        assertSame(software, MicrophoneOpusEncoders.create(48_000, platform = { missing }, software = { software }))
-        assertTrue(missing.closed)
+        assertSame(
+            platform,
+            MicrophoneOpusEncoders.create(48_000, platform = { platform }, software = { software }),
+        )
+
+        // A platform encoder that cannot encode is released, and the bundled Java encoder takes over.
+        val broken = FakeEncoder(available = false)
+        assertSame(
+            software,
+            MicrophoneOpusEncoders.create(48_000, platform = { broken }, software = { software }),
+        )
+        assertTrue(broken.closed)
+        assertFalse(software.closed)
 
         val brokenSoftware = FakeEncoder(available = false)
-        assertNull(MicrophoneOpusEncoders.create(48_000, platform = { FakeEncoder(false) }, software = { brokenSoftware }))
+        assertNull(
+            MicrophoneOpusEncoders.create(
+                48_000,
+                platform = { null },
+                software = { brokenSoftware },
+            ),
+        )
         assertTrue(brokenSoftware.closed)
+    }
+
+    @Test
+    fun aRealSoftwareEncoderIsProducedWhenThePlatformFactoryFindsNothing() {
+        val created = MicrophoneOpusEncoders.create(48_000, platform = { null }) { SoftwareOpusEncoder(it) }
+        assertTrue(created is SoftwareOpusEncoder)
+        created!!.close()
+    }
+
+    /**
+     * Concentus compiles the reference library's debug asserts into every build, and a failed check
+     * surfaces as an `AssertionError` — an `Error`, not an `Exception`. Before this, one failing frame
+     * escaped `encode()`, ended the microphone thread, and took DiPlay with it (upstream #865, fixed in
+     * upstream 4791f5d0). A failed check must cost that one frame and nothing else.
+     */
+    @Test
+    fun aFailedConcentusAssertionCostsOneFrameAndNotTheMicrophoneThread() {
+        val reported = mutableListOf<String>()
+        val encoder = SoftwareOpusEncoder(
+            bitrate = 48_000,
+            onError = { message, _ -> reported.add(message) },
+            create = { ThrowingOpusEncoder() },
+        )
+        assertTrue(encoder.available)
+
+        // The call must return normally rather than let the AssertionError escape.
+        assertTrue("an AssertionError must not escape encode()", encoder.encode(toneFrame(0)).isEmpty())
+        assertEquals(1, reported.size)
+        assertEquals("software Opus encode failed", reported.single())
+
+        // And it stays usable: the second failing frame still does not throw. The report counter is
+        // bounded by MAX_REPORTED_FAILURES (3), so it is allowed to speak again here — what matters is
+        // that the count stays bounded and the call still returns.
+        assertTrue(encoder.encode(toneFrame(1)).isEmpty())
+        assertTrue("reports must stay bounded", reported.size in 1..3)
+        assertEquals("software Opus encode failed", reported.last())
+        encoder.close()
+    }
+
+    /** An OpusEncoder whose encode() throws the Error Concentus raises from a failed assertion. */
+    private class ThrowingOpusEncoder :
+        org.concentus.OpusEncoder(48_000, 1, org.concentus.OpusApplication.OPUS_APPLICATION_VOIP) {
+        override fun encode(
+            pcm: ByteArray?, pcm_offset: Int, frame_size: Int,
+            data: ByteArray?, data_offset: Int, max_data_bytes: Int,
+        ): Int = throw AssertionError("concentus assertion")
     }
 
     private fun toneFrame(index: Int): ByteArray {

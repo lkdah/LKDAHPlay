@@ -4,11 +4,13 @@ import android.util.Log
 import java.io.Closeable
 import java.io.DataInputStream
 import java.math.BigInteger
-import java.net.ServerSocket
-import java.net.Socket
+import com.shilapi.xcertplay.transport.DuplexSocket
+import com.shilapi.xcertplay.transport.KernelSessionNetwork
+import com.shilapi.xcertplay.transport.StreamNetwork
 import java.net.InetAddress
 import java.util.ArrayDeque
 import java.util.concurrent.atomic.AtomicBoolean
+import com.shilapi.xcertplay.compat.WorkerThreads
 
 /**
  * CarPlay's main buffered audio (WWDC23 "Enhanced buffering"). For apps that support it (Apple Music),
@@ -20,6 +22,9 @@ import java.util.concurrent.atomic.AtomicBoolean
  * Frames are length-prefixed RTP packets sealed with the stream's key (shk) like the other audio
  * streams. They are kept here and handed to the [MediaSink] about [LEAD_MILLIS] ahead of playback, so
  * the media renderer (focus, ducking, channel settings) treats them like any music stream.
+ *
+ * The fill is paced once [PACED_FILL_FLOOR_MILLIS] of music is queued, because taking the two-minute
+ * buffer as fast as TCP delivers it starves the realtime audio and the video on the same link.
  */
 internal class BufferedAudioStream(
     private val key: ByteArray,
@@ -27,8 +32,11 @@ internal class BufferedAudioStream(
     private val sink: MediaSink,
     private val log: (String) -> Unit = {},
     private val nanoTime: () -> Long = System::nanoTime,
+    /** Injectable so the paced fill can be driven deterministically in tests. */
     private val pause: (Long) -> Unit = { Thread.sleep(it) },
     private val expectedPeer: InetAddress = InetAddress.getLoopbackAddress(),
+    /** The listener comes from here so the wired path can run on a userspace stack. */
+    private val network: StreamNetwork = KernelSessionNetwork,
 ) : Closeable {
     internal class Frame(val sequence: Int, val timestamp: Long, val rtp: ByteArray)
 
@@ -38,9 +46,9 @@ internal class BufferedAudioStream(
     private var cleanupStarted = false // guarded by lock; permits reentrant close without recursion
     @Volatile internal var outputCleanupComplete = false
         private set
-    private val server = ServerSocket(0)
+    private val server = network.listen(serverBindAddress(), port = 0, reuseAddress = true)
     private val boundPort = server.localPort
-    @Volatile private var client: Socket? = null
+    @Volatile private var client: DuplexSocket? = null
     private val lock = Object()
     private val queue = ArrayDeque<Frame>()
     // Retain the small renderer preload until its estimated audible position passes it. A pause
@@ -50,6 +58,7 @@ internal class BufferedAudioStream(
     private var queuedBytes = 0L
     private val maxBufferedFrames = (format.sampleRate * MAX_BUFFER_MILLIS / (SAMPLES_PER_FRAME * 1000)).toInt()
     // Music that must be queued before the fill is paced, and the wall time one frame then costs.
+    // Both are derived from the stream's format, so a format change moves the floor with it.
     private val pacedFillFloorFrames =
         (format.sampleRate * PACED_FILL_FLOOR_MILLIS / (SAMPLES_PER_FRAME * 1000)).toInt()
     private val pacedFrameMillis =
@@ -58,10 +67,6 @@ internal class BufferedAudioStream(
     // Playback state, guarded by [lock].
     private var rate = 0
     private var flushUntil: Long? = null
-    // The FLUSHBUFFERED sequence frontier: unlike RTP timestamps, which restart at a random
-    // base per track, the sequence runs through the whole session, so it stays meaningful
-    // across a track change. Null when no flush has named one.
-    private var flushUntilSeq: Long? = null
     private var anchorRtp: Long? = null
     private var anchorNtp: BigInteger? = null
     private var feedStartTimestamp: Long? = null
@@ -73,19 +78,19 @@ internal class BufferedAudioStream(
 
     fun start() {
         if (closed.get() || !started.compareAndSet(false, true)) return
-        Thread({ receive() }, "airplay-buffered-rx").apply { isDaemon = true; start() }
-        Thread({ feed() }, "airplay-buffered-feed").apply { isDaemon = true; start() }
+        WorkerThreads.create({ receive() }, "airplay-buffered-rx").apply { isDaemon = true; start() }
+        WorkerThreads.create({ feed() }, "airplay-buffered-feed").apply { isDaemon = true; start() }
     }
 
     private fun receive() {
-        var accepted: Socket? = null
+        var accepted: DuplexSocket? = null
         try {
             val socket = acceptPeer() ?: return
             accepted = socket
             // One stream has one TCP sender. Release the listening socket after ownership is set.
             server.close()
             log("Buffered audio: connected")
-            val input = DataInputStream(socket.getInputStream().buffered())
+            val input = DataInputStream(socket.inputStream.buffered())
             var failures = 0
             var receivedBytes = 0L
             var windowStart = nanoTime()
@@ -116,30 +121,24 @@ internal class BufferedAudioStream(
                 var pacing = false
                 synchronized(lock) {
                     while (!closed.get() &&
-                        !isStaleLocked(frame) &&
+                        flushUntil?.let { before(frame.timestamp, it) } != true &&
                         (queuedBytes + frame.rtp.size > AUDIO_BUFFER_BYTES || queue.size + fed.size >= maxBufferedFrames)) {
                         // TCP backpressure preserves music rather than dropping an arbitrary part
                         // of a track. Close, playback and flush all wake the bounded receiver.
                         lock.wait()
                     }
                     if (closed.get()) return
-                    if (isStaleLocked(frame)) return@synchronized
+                    if (flushUntil?.let { before(frame.timestamp, it) } == true) return@synchronized
                     queue.addLast(frame)
                     queuedBytes += frame.rtp.size
-                    // The frontier has served its purpose: frames arrive in order over
-                    // one TCP connection, so once a frame at or after it is queued,
-                    // nothing older can follow. Clear it here, or the 16-bit compare
-                    // flips after 32 768 frames (~11.7 min) and receive() silently
-                    // drops the next ~11.7 min of audio.
-                    val frontier = flushUntilSeq
-                    if (frontier != null && !seqBefore(frame.sequence, frontier)) flushUntilSeq = null
                     lock.notifyAll()
                     // Past the floor, hold the intake near FILL_RATE_MULTIPLE times real time.
                     // Reading the remaining two minutes as fast as TCP allows is a multi-megabit
                     // burst that starves the realtime audio and the video sharing the link.
                     // Playback is anchored START_LATENCY_MILLIS after the first frame either way,
-                    // so pacing the fill never delays the music, and a queue drained by playback
-                    // or by a flush falls back below the floor and refills at full speed.
+                    // so pacing the fill never delays the music. The decision is read from the live
+                    // queue per frame rather than from a counter, so a queue drained by playback or
+                    // emptied by a flush falls back below the floor and refills at full speed.
                     pacing = queue.size + fed.size >= pacedFillFloorFrames
                 }
                 if (pacing) pause(pacedFrameMillis)
@@ -152,7 +151,7 @@ internal class BufferedAudioStream(
         }
     }
 
-    private fun acceptPeer(): Socket? {
+    private fun acceptPeer(): DuplexSocket? {
         while (!closed.get()) {
             val socket = server.accept()
             val accepted = synchronized(lock) {
@@ -160,11 +159,14 @@ internal class BufferedAudioStream(
                     runCatching { socket.close() }
                     return null
                 }
-                if (socket.inetAddress != expectedPeer) {
+                if (socket.remoteSocketAddress?.address != expectedPeer) {
                     runCatching { socket.close() }
                     log("Buffered audio: rejected sender outside the control session")
                     false
                 } else {
+                    // CS11: same pacing trick as the video socket — a tight receive window keeps
+                    // this TCP stream from bursting into the NCM link.
+                    runCatching { socket.receiveBufferSize = 64 * 1024 }
                     client = socket
                     true
                 }
@@ -245,32 +247,11 @@ internal class BufferedAudioStream(
     /** GETANCHOR: the current anchor, or null before the first SETRATE. */
     fun anchor(): Map<String, Any?>? = synchronized(lock) { anchorLocked() }
 
-    /**
-     * FLUSHBUFFERED: drop what was sent before [untilTimestamp]/[untilSeq] and restart the output there.
-     *
-     * The sequence is the authority when the iPhone names one (#1031): every track restarts its
-     * RTP timestamps at a random 32-bit base, so when the new base jumps more than half the
-     * 32-bit range past the old frames, [before] reads the old frames as *after* the flush
-     * point and keeps them — the old song then plays from the socket backlog while the phone
-     * shows the new one. Sequences run through the whole session, so they cannot invert.
-     * Without a sequence the timestamp drop is kept as the fallback. The frontier
-     * clears itself in receive() once a frame at or after it is queued, so it cannot
-     * outlive the skip that set it.
-     */
-    fun flush(untilTimestamp: Long?, untilSeq: Long? = null) = synchronized(lock) {
+    /** FLUSHBUFFERED: drop what was sent before [untilTimestamp] and restart the output there. */
+    fun flush(untilTimestamp: Long?) = synchronized(lock) {
         if (closed.get()) return@synchronized
         restoreFedLocked()
-        if (untilSeq != null) {
-            dropBeforeSeqLocked(untilSeq)
-            // The timestamp is in the old track's timeline: once the sequence
-            // frontier clears, `before(newFrame, flushUntil)` would drop new-track
-            // frames that arrive before SETRATE. SETRATE already sets flushUntil
-            // from its own rtpTime, so nothing is kept here.
-            flushUntil = null
-        } else {
-            flushUntilSeq = null
-            if (untilTimestamp != null) dropBeforeLocked(untilTimestamp)
-        }
+        if (untilTimestamp != null) dropBeforeLocked(untilTimestamp)
         restartOutputLocked()
         lock.notifyAll()
     }
@@ -310,25 +291,6 @@ internal class BufferedAudioStream(
             queuedBytes -= queue.pollFirst()!!.rtp.size
         }
         lock.notifyAll()
-    }
-
-    private fun dropBeforeSeqLocked(untilSeq: Long) {
-        flushUntilSeq = untilSeq
-        while (queue.peekFirst()?.let { seqBefore(it.sequence, untilSeq) } == true) {
-            queuedBytes -= queue.pollFirst()!!.rtp.size
-        }
-        lock.notifyAll()
-    }
-
-    /**
-     * Whether an arriving frame was sent before the last flush. The sequence frontier wins
-     * when one is known; the timestamp comparison is only the fallback for senders that do
-     * not name a sequence, and it cannot be trusted across a track change (see [flush]).
-     */
-    private fun isStaleLocked(frame: Frame): Boolean {
-        flushUntilSeq?.let { return seqBefore(frame.sequence, it) }
-        flushUntil?.let { return before(frame.timestamp, it) }
-        return false
     }
 
     private fun retireFedLocked() {
@@ -384,9 +346,16 @@ internal class BufferedAudioStream(
         /** Advertised and locally enforced; a full buffer applies TCP backpressure. */
         const val AUDIO_BUFFER_BYTES = 8 * 1024 * 1024
         private const val MAX_BUFFER_MILLIS = 120_000L
-        /** Music queued before the fill is paced, so a gap right after a track starts is covered. */
+        /**
+         * Music queued before the fill is paced: enough to ride out the gap right after a track
+         * starts, where a stall would be audible, without ever letting the intake race TCP.
+         */
         private const val PACED_FILL_FLOOR_MILLIS = 15_000L
-        /** Ceiling on the intake past that floor, as a multiple of real time. */
+        /**
+         * Ceiling on the intake past that floor, as a multiple of real time. Four times real time
+         * still fills the two-minute buffer in about twenty-six seconds, at roughly a quarter of the
+         * burst rate that starves the realtime audio and the video sharing the link.
+         */
         private const val FILL_RATE_MULTIPLE = 4L
         internal const val LEAD_MILLIS = 1_000L
         /** About when the first fed sample is heard: the media renderer's start level and the decoder. */
@@ -436,19 +405,6 @@ internal class BufferedAudioStream(
 
         /** Whether RTP timestamp [a] comes before [b], across the 32-bit wrap. */
         internal fun before(a: Long, b: Long): Boolean = ((a - b) and U32) >= 0x8000_0000L
-
-        /**
-         * Whether the raw 16-bit RTP sequence [seq] was sent before the extended sequence
-         * [untilSeq]. The sender's extended count keeps running past 65535 while a frame
-         * carries only the low 16 bits, so the frame is unwrapped to the extended value
-         * nearest [untilSeq]. A frame within half the 16-bit range behind it is stale; a
-         * frame ahead of it (or exactly at it) is kept. The buffered backlog never spans
-         * anywhere near 32767 frames — the queue caps at 5625 — so the unwrap is unambiguous.
-         */
-        internal fun seqBefore(seq: Int, untilSeq: Long): Boolean {
-            val delta = (untilSeq - seq.toLong()) and 0xffffL
-            return delta in 1..0x7fffL
-        }
 
         private fun u32(bytes: ByteArray, offset: Int): Long =
             ((bytes[offset].toLong() and 0xff) shl 24) or ((bytes[offset + 1].toLong() and 0xff) shl 16) or

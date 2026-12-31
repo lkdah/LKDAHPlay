@@ -2,6 +2,7 @@ package com.shilapi.xcertplay.airplay
 
 import java.net.InetAddress
 import java.net.Socket
+import com.shilapi.xcertplay.transport.KernelSessionNetwork
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -13,7 +14,7 @@ class AirPlayIapTunnelStreamTest {
         val session = testSession()
         val bridge = AirPlayIapTunnelStream(
             session = session,
-            tunnel = IapTunnel(ByteArray(32), InetAddress.getByName("127.0.0.1")),
+            tunnel = IapTunnel(ByteArray(32)),
             sendCommand = { data, _ ->
                 sent += data.copyOf()
                 true
@@ -41,7 +42,6 @@ class AirPlayIapTunnelStreamTest {
             session = testSession(),
             tunnel = IapTunnel(
                 readKey = ByteArray(32),
-                expectedPeer = InetAddress.getByName("::1"),
                 bindAddress = InetAddress.getByName("::"),
             ),
             sendCommand = { _, _ -> true },
@@ -56,7 +56,7 @@ class AirPlayIapTunnelStreamTest {
     }
 
     private fun testSession(): AirPlaySession = AirPlaySession(
-        socket = Socket(),
+        socket = KernelSessionNetwork.wrap(Socket()),
         config = AirPlayConfig(
             deviceName = "test",
             deviceId = "02:00:00:00:00:02",

@@ -5,7 +5,6 @@ import android.content.Context
 import android.location.Location
 import android.location.LocationListener
 import android.location.LocationManager
-import android.os.Build
 import android.os.Bundle
 import android.os.Looper
 import android.util.Log
@@ -13,6 +12,7 @@ import com.shilapi.xcertplay.transport.CarPlayLocationFix
 import com.shilapi.xcertplay.transport.Iap2LocationProvider
 import com.shilapi.xcertplay.transport.NmeaLocationEncoder
 import java.util.concurrent.ConcurrentHashMap
+import com.shilapi.xcertplay.compat.systemService
 
 /**
  * Foreground Android location source for iAP2 LocationInformation.
@@ -24,13 +24,10 @@ class AndroidCarPlayLocationProvider(
     private val preferredLocationAgeMillis: Long = DEFAULT_PREFERRED_LOCATION_AGE_MILLIS,
 ) : Iap2LocationProvider {
     private val locationManager =
-        context.applicationContext.getSystemService(LocationManager::class.java)
+        context.applicationContext.systemService(LocationManager::class.java)
     private val stateLock = Any()
     private val preferredProviders = buildList {
         add(LocationManager.GPS_PROVIDER)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            add(LocationManager.FUSED_PROVIDER)
-        }
         add(LocationManager.NETWORK_PROVIDER)
     }.filter { it in locationManager.allProviders }
     private val latestFixes = ConcurrentHashMap<String, Location>()

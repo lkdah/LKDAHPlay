@@ -1,19 +1,23 @@
 package com.shilapi.xcertplay.media
 
-/** Running totals of one decoder: frames received and shown, and the queue-to-output time of shown frames. */
-data class LiveVideoCounters(
-    val received: Long,
-    val rendered: Long,
-    val decodeNanos: Long,
-    val decodeSamples: Long,
-)
+import kotlin.math.roundToInt
 
-/** What the live FPS counter shows for the last interval; [decodeMillis] is -1 when no frame was timed. */
-data class LiveVideoReading(val shownFps: Int, val receivedFps: Int, val decodeMillis: Int)
+/** Cumulative video counters, sampled by the on-screen FPS overlay. */
+data class LiveVideoCounters(val received: Long, val rendered: Long)
 
 /**
- * Turns successive [LiveVideoCounters] into per-interval rates. The first sample, and one taken after the
- * totals went backwards (a new decoder), only sets the baseline.
+ * One sampling window's rates: [shownFps] rendered, [receivedFps] arrived from the phone, and
+ * [lostPercent] the share of that window's arrivals that never reached the screen.
+ */
+data class LiveVideoReading(val shownFps: Int, val receivedFps: Int, val lostPercent: Int)
+
+/**
+ * Turns two cumulative counters into per-second rates for the "显示画面帧率" overlay.
+ *
+ * Ported from EasyPlay 10-80's `LegacyLiveVideoMeter` (docs/_digest/94): the overlay samples once a
+ * second, and the five-second [VideoStats] window cannot be reused because it resets its counters.
+ * A counter that goes backwards means the session restarted, so that sample returns null and the
+ * overlay keeps its last text until the next window.
  */
 class LiveVideoMeter {
     private var last: LiveVideoCounters? = null
@@ -21,18 +25,23 @@ class LiveVideoMeter {
 
     fun update(counters: LiveVideoCounters?, nowNanos: Long): LiveVideoReading? {
         val previous = last
-        val elapsed = nowNanos - lastNanos
+        val elapsedNs = nowNanos - lastNanos
         last = counters
         lastNanos = nowNanos
-        if (counters == null || previous == null || elapsed <= 0 ||
-            counters.received < previous.received || counters.rendered < previous.rendered) return null
-        val seconds = elapsed / 1e9
-        val samples = counters.decodeSamples - previous.decodeSamples
-        val decode = if (samples > 0) ((counters.decodeNanos - previous.decodeNanos) / samples / 1_000_000).toInt() else -1
+        if (counters == null || previous == null || elapsedNs <= 0L) return null
+        if (counters.received < previous.received || counters.rendered < previous.rendered) return null
+        val seconds = elapsedNs / 1e9
+        if (seconds <= 0.0) return null
+        val receivedDelta = counters.received - previous.received
+        val renderedDelta = counters.rendered - previous.rendered
         return LiveVideoReading(
-            shownFps = Math.round((counters.rendered - previous.rendered) / seconds).toInt(),
-            receivedFps = Math.round((counters.received - previous.received) / seconds).toInt(),
-            decodeMillis = decode,
+            shownFps = (renderedDelta / seconds).roundToInt().coerceAtLeast(0),
+            receivedFps = (receivedDelta / seconds).roundToInt().coerceAtLeast(0),
+            // 与两个 FPS 用同一窗口的原始增量算，避免先四舍五入再相除带来的误差。
+            // 一帧都没收到时没有可比的分母，按 0% 显示。
+            lostPercent = if (receivedDelta <= 0L) 0 else
+                (((receivedDelta - renderedDelta).coerceAtLeast(0L) * 100.0) / receivedDelta)
+                    .roundToInt().coerceIn(0, 100),
         )
     }
 

@@ -64,38 +64,13 @@ class NcmUsbBridgeFramingTest {
     }
 
     @Test fun nonzeroGarbageAfterAlignedBlockIsSkippedAndTheNextBlockRecovered() {
-        val chunks = listOf(unpadded(alignedFrame, 1) + byteArrayOf(0x55), Ntb16Codec.build(smallFrame, 2))
-        NcmFramingReplay.chunks.addAll(chunks)
+        NcmFramingReplay.chunks.add(unpadded(alignedFrame, 1) + byteArrayOf(0x55))
+        NcmFramingReplay.chunks.add(Ntb16Codec.build(smallFrame, 2))
         val diagnostics = withBridge { ncm ->
             assertArrayEquals(alignedFrame, ncm.recv(50))
             assertArrayEquals(smallFrame, ncm.recv(50))
         }
-        assertEquals(
-            listOf(
-                "NCM resynchronized after Invalid NTB16 short-packet pad; skipped=1 resyncs=1",
-                NcmUsbBridge.resyncTotals(resyncs = 1, skippedBytes = 1, inBytes = chunks.sumOf { it.size }.toLong()),
-            ),
-            diagnostics,
-        )
-    }
-
-    @Test fun closingReportsEveryResyncWhereThePerResyncLinesStopAtFive() {
-        // #1378: the per-resync lines show the first five and every 50th, too few to compare two sessions.
-        val junk = ByteArray(5) { 0x55 }
-        val chunk = (1..7).fold(ByteArray(0)) { bytes, sequence -> bytes + junk + Ntb16Codec.build(smallFrame, sequence) }
-        NcmFramingReplay.chunks.add(chunk)
-        val diagnostics = withBridge { ncm -> repeat(7) { assertArrayEquals(smallFrame, ncm.recv(50)) } }
-        val header = "NCM resynchronized after NCM read buffer does not begin with an NTB16 header"
-        assertEquals(
-            (1..5).map { "$header; skipped=5 resyncs=$it" } +
-                "NCM bulk-in resync totals resyncs=7 skippedBytes=35 inBytes=${chunk.size}",
-            diagnostics,
-        )
-    }
-
-    @Test fun closingReportsTotalsForABridgeWithNoResync() {
-        val diagnostics = withBridge { }
-        assertEquals(listOf("NCM bulk-in resync totals resyncs=0 skippedBytes=0 inBytes=0"), diagnostics)
+        assertEquals(listOf("NCM resynchronized after Invalid NTB16 short-packet pad; skipped=1 resyncs=1"), diagnostics)
     }
 
     @Test fun nextHeaderWithOnlyItsFirstSignatureByteCorrectIsDropped() {
@@ -122,23 +97,6 @@ class NcmUsbBridgeFramingTest {
             assertArrayEquals(smallFrame, ncm.recv(50))
             assertArrayEquals(smallFrame, ncm.recv(50))
         }
-    }
-
-    @Test fun fullSpeedLinkAcceptsThePadAfterA64ByteAlignedBlock() {
-        val frame64 = ByteArray(484 - 448) { (it * 7).toByte() } // 28 + 36 = 64 bytes
-        val block = Ntb16Codec.build(frame64, 1)
-        assertEquals(64, block.size)
-        val chunk = block + byteArrayOf(0) + Ntb16Codec.build(smallFrame, 2)
-        NcmFramingReplay.chunks.add(chunk)
-        val diagnostics = withBridge(packetSize = 64) { ncm ->
-            assertArrayEquals(frame64, ncm.recv(50))
-            assertArrayEquals(smallFrame, ncm.recv(50))
-        }
-        assertEquals(
-            "A 64-byte link pad is expected, not a resync",
-            listOf(NcmUsbBridge.resyncTotals(resyncs = 0, skippedBytes = 0, inBytes = chunk.size.toLong())),
-            diagnostics,
-        )
     }
 
     @Test fun aBlockCutShortInTheMiddleOfAStreamLosesOnlyThatBlock() {
@@ -202,9 +160,29 @@ class NcmUsbBridgeFramingTest {
             ClassParameter.from(Int::class.javaPrimitiveType, packetSize),
             ClassParameter.from(Int::class.javaPrimitiveType, 0))
         val diagnostics = mutableListOf<String>()
-        val ncm = NcmUsbBridge(connection, endpoint(0x06), endpoint(0x85), null, emptyList(), null, diagnostics::add)
+        val ncm = NcmUsbBridge(connection, endpoint(0x06), endpoint(0x85), null, emptyList(), null,
+            onDiagnostic = { diagnostics.add(it) })
         try { block(ncm) } finally { ncm.close() }
         return diagnostics
+    }
+
+    /**
+     * The pad is required by the *link's* packet size, not by a constant 512.
+     *
+     * A full-speed link is 64 bytes, so a 64-byte NTB needs the pad while a 512-byte multiple does not. Before
+     * this the bridge compared every block length against 512, so on a 64-byte link it either waited for a pad
+     * that never came or ate the next header. Ported from upstream 5a5b5328.
+     */
+    @Test fun fullSpeedLinkAcceptsThePadAfterA64ByteAlignedBlock() {
+        val frame64 = ByteArray(36) { (it * 7).toByte() } // 28-byte NTB header + 36-byte frame = 64 bytes
+        val block = Ntb16Codec.build(frame64, 1)
+        assertEquals(64, block.size)
+        NcmFramingReplay.chunks.add(block + byteArrayOf(0) + Ntb16Codec.build(smallFrame, 2))
+        val diagnostics = withBridge(packetSize = 64) { ncm ->
+            assertArrayEquals(frame64, ncm.recv(50))
+            assertArrayEquals(smallFrame, ncm.recv(50))
+        }
+        assertTrue("A 64-byte link pad is expected, not a resync: $diagnostics", diagnostics.isEmpty())
     }
 
     companion object {
@@ -230,13 +208,15 @@ class NcmFramingRequestShadow {
         NcmFramingReplay.buffer = buffer
         return true
     }
+    @Implementation fun queue(buffer: ByteBuffer, length: Int): Boolean = queue(buffer)
     @Implementation fun cancel() = true
     @Implementation fun close() = Unit
 }
 
 @Implements(UsbDeviceConnection::class)
 class NcmFramingConnectionShadow {
-    @Implementation fun requestWait(timeoutMillis: Long): UsbRequest {
+    @Implementation fun requestWait(timeoutMillis: Long): UsbRequest = requestWait()
+    @Implementation fun requestWait(): UsbRequest {
         val chunk = NcmFramingReplay.chunks.pollFirst() ?: throw TimeoutException()
         NcmFramingReplay.buffer!!.put(chunk)
         NcmFramingReplay.completions += 1

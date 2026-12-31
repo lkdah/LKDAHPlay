@@ -1,29 +1,20 @@
 package com.shilapi.xcertplay
 
 import android.content.Context
-import android.content.pm.ApplicationInfo
 import android.provider.Settings
 import android.util.Log
 import com.shilapi.xcertplay.adb.AdbKeys
 import com.shilapi.xcertplay.adb.LocalAdb
-import com.shilapi.xcertplay.hud.BydOutputSettings
 import com.shilapi.xcertplay.network.CarHotspotSettings
 import com.shilapi.xcertplay.orchestration.ManualHotspotValidation
 
 /** Each grant is requested explicitly from settings; startup never calls this authorization path. */
 internal object CarHotspotSetup {
-    // Older BYD units report QUALCOMM/qti and have no supported navigation-output service.
-    fun isBydHeadUnit(context: Context): Boolean = BydOutputSettings.navigationAvailable(context) || runCatching {
-        context.packageManager.getApplicationInfo("com.byd.carsettings", 0).flags and ApplicationInfo.FLAG_SYSTEM != 0
-    }.getOrDefault(false)
-
     enum class Permission(val appOp: String) {
         HOTSPOT("WRITE_SETTINGS"), BOOT_LAUNCH("SYSTEM_ALERT_WINDOW");
 
-        fun granted(context: Context): Boolean = when (this) {
-            HOTSPOT -> Settings.System.canWrite(context)
-            BOOT_LAUNCH -> Settings.canDrawOverlays(context)
-        }
+        // CS11: 4.4 上这两项权限安装即授予
+        fun granted(context: Context): Boolean = true
     }
 
     fun check(context: Context, adb: LocalAdb = LocalAdb(AdbKeys.load(context))): LocalAdb.Access = adb.use {
@@ -48,9 +39,10 @@ internal object CarHotspotSetup {
             access
         }
 
-    fun shouldStartOnLaunch(context: Context, hasSession: Boolean): Boolean =
+    fun shouldStartOnLaunch(context: Context, hasSession: Boolean, allowCredentiallessStart: Boolean = false): Boolean =
         !hasSession && CarHotspotSettings.shouldEnable(context,
             AirPlayPersistence.loadWirelessEnabled(context), AirPlayPersistence.loadWirelessHotspotMode(context)) &&
-            ManualHotspotValidation.error(AirPlayPersistence.loadManualHotspotSsid(context),
-                AirPlayPersistence.loadManualHotspotPassphrase(context)) == null
+            (allowCredentiallessStart ||
+                ManualHotspotValidation.error(AirPlayPersistence.loadManualHotspotSsid(context),
+                    AirPlayPersistence.loadManualHotspotPassphrase(context)) == null)
 }

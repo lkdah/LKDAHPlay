@@ -7,10 +7,12 @@ import org.robolectric.annotation.Resetter
 import org.robolectric.shadows.ShadowAudioManager
 
 /**
- * The audio mode as AudioService keeps it: one request per process, the most recent one in force, and
+ * The audio mode as AudioService keeps it: one request per process, the newest one in force, and
  * MODE_NORMAL withdrawing the caller's own request (`AudioService.setModeInt`). Robolectric keeps only the
  * last mode set, so it cannot show DiPlay holding a mode after the process that set it first lets go.
  * Everything this test process sets is DiPlay's request; [otherProcess] stands for Telecom or the car's phone.
+ *
+ * Ported from upstream DiPlay `fafa2d8c` (doc 102, P1-1).
  */
 @Implements(AudioManager::class)
 open class ShadowAudioModeRequests : ShadowAudioManager() {

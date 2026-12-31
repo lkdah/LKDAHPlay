@@ -28,13 +28,11 @@ object AirPlayInfoPlist {
     fun features(config: AirPlayConfig): Long =
         if (config.disableAudioOutput) CARPLAY_FEATURES_NO_AUDIO else CARPLAY_FEATURES
 
-    fun build(config: AirPlayConfig): Map<String, Any?> {
+    fun build(config: AirPlayConfig, audioFormatOverride: AudioFormatOverride = AudioFormatOverride.AUTO): Map<String, Any?> {
         val displays = arrayListOf<Any?>(
-            displayEntry(config.main, STREAM_TYPE_MAIN_SCREEN, MAIN_UUID, config.declareAutomaticAppearance),
+            displayEntry(config.main, STREAM_TYPE_MAIN_SCREEN, MAIN_UUID),
         )
-        config.cluster?.let {
-            displays.add(displayEntry(it, STREAM_TYPE_ALT_SCREEN, ALT_UUID, config.declareAutomaticAppearance))
-        }
+        config.cluster?.let { displays.add(displayEntry(it, STREAM_TYPE_ALT_SCREEN, ALT_UUID)) }
 
         val info = linkedMapOf<String, Any?>(
             "sourceVersion" to config.sourceVersion,
@@ -52,15 +50,21 @@ object AirPlayInfoPlist {
         )
         if (!config.disableAudioOutput) {
             info["audioLatencies"] = audioLatencies()
-            info["audioFormats"] = audioFormats(config.entertainmentSampleRate, config.microphone, config.mainBufferedAudio, config.microphoneOpus,
-                config.speechWithout8And16Khz, config.callAtCallRate)
+            info["audioFormats"] = audioFormats(
+                config.entertainmentSampleRate,
+                config.microphone,
+                config.mainBufferedAudio,
+                config.microphoneOpus,
+                config.opusOutput,
+                audioFormatOverride,
+            )
         }
         info["extendedFeatures"] = listOf("vocoderInfo", "enhancedRequestCarUI")
         info["displays"] = displays
         info["hidDevices"] = listOf(
             AirPlayHid.touchHidDevice(config.main.widthPixels, config.main.heightPixels, MAIN_UUID),
             AirPlayHid.knobHidDevice(MAIN_UUID),
-            AirPlayHid.mediaHidDevice(MAIN_UUID, config.mediaSeekKeys),
+            AirPlayHid.mediaHidDevice(MAIN_UUID),
             AirPlayHid.telephonyHidDevice(MAIN_UUID),
         )
         if (config.icons.isNotEmpty()) {
@@ -75,7 +79,6 @@ object AirPlayInfoPlist {
                 )
             }
         }
-        if (config.hevc) info["hevcInfo"] = emptyMap<String, Any?>()
         // With the mainBuffered session feature the iPhone requires this key; an empty dictionary is accepted.
         if (config.bufferedAudioOutputEnabled) info["mainBufferedInfo"] = emptyMap<String, Any?>()
         if (config.videoInCar) {
@@ -126,8 +129,8 @@ object AirPlayInfoPlist {
         microphone: Boolean,
         mainBuffered: Boolean = false,
         microphoneOpus: Boolean = true,
-        speechWithout8And16Khz: Boolean = false,
-        callAtCallRate: Boolean = false,
+        opusOutput: Boolean = true,
+        override: AudioFormatOverride = AudioFormatOverride.AUTO,
     ): List<Map<String, Any?>> {
         fun format(type: Int, audioType: String, outputFormats: Int, inputFormats: Int? = null): Map<String, Any?> {
             val entry = linkedMapOf<String, Any?>(
@@ -142,32 +145,39 @@ object AirPlayInfoPlist {
         val is48 = entertainmentRate == 48000
         val pcmVoice = 0x3fc
         val pcm = pcmVoice or (if (is48) 0xc000 else 0xc00)
-        // PCM 8 kHz and 16 kHz, mono and stereo.
-        val speech = if (speechWithout8And16Khz) pcm and 0x3c.inv() else pcm
         val pcmMono = 0x154 or (if (is48) 0x4000 else 0x400)
-        val opus = 0x70000000
+        val opus = if (opusOutput) 0x70000000 else 0
         val aacLc = if (is48) 0x800000 else 0x400000
-        // Calls at their own rate: PCM mono at the vocoder rates (8, 16, 24, 32 kHz), no Opus and no 44.1/48 kHz.
-        val telephonyOutput = if (callAtCallRate) 0x154 else pcmMono or opus
         val pcmInput = if (microphone) pcmMono else null
-        // Retain Opus whenever platform or bundled software encoding is usable. PCM-only wireless
-        // negotiation is not a universal fallback; a missing MediaCodec encoder is insufficient.
+        // CS11: audioOutputFormats keeps advertising Opus in every entry above; only the input side
+        // is gated. Removing Opus from the output formats made iOS build no audio stream at all
+        // (docs 27/39), so a head unit that cannot encode must still be offered Opus for playback —
+        // the decoder always exists, the encoder may not.
+        // Retain Opus on the input whenever platform or bundled software encoding is usable.
+        // PCM-only wireless negotiation is not a universal fallback; a missing MediaCodec encoder
+        // is insufficient while libopus or the vendored Java encoder can still produce packets.
         val wirelessInput = if (microphone) (if (microphoneOpus) pcmMono or opus else pcmMono) else null
-        // The iPhone picks one audioFormat for both directions of the call stream, so the call microphone is offered
-        // at the same rates; otherwise a 48 kHz microphone offer let it keep choosing 48 kHz.
-        val telephonyInput = if (callAtCallRate && microphone) 0x154 else wirelessInput
+
+        // The media entry is the one iOS uses for music (measured: type 100/LPCM wired, type 102/AAC
+        // wireless), so the override moves only that entry plus the buffered stream. Everything else -
+        // microphone input formats, telephony, speech recognition - stays as shipped, because removing
+        // formats there made iOS build no audio stream at all (docs 27/39).
+        val mediaOutput = if (override == AudioFormatOverride.NO_PCM) aacLc else pcm
 
         return listOf(
             format(100, "compatibility", pcm, pcmInput),
             format(101, "compatibility", pcm),
-            format(100, "default", speech or opus, wirelessInput),
-            format(100, "alert", speech or opus),
-            format(100, "media", pcm),
-            format(100, "telephony", telephonyOutput, telephonyInput),
+            format(100, "default", pcm or opus, wirelessInput),
+            format(100, "alert", pcm or opus),
+            format(100, "media", mediaOutput),
+            format(100, "telephony", pcmMono or opus, wirelessInput),
             format(100, "speechRecognition", pcmMono or opus, wirelessInput),
-            format(101, "default", speech or opus),
-            format(102, "media", aacLc),
-        ) + if (mainBuffered) {
+            format(101, "default", pcm or opus),
+        ) + if (override == AudioFormatOverride.NO_AAC) {
+            emptyList()
+        } else {
+            listOf(format(102, "media", aacLc))
+        } + if (mainBuffered && override != AudioFormatOverride.NO_AAC) {
             // The buffered music stream; the iPhone (iOS 27) opened it only with AAC-LC, not PCM or ALAC.
             listOf(format(BufferedAudioStream.STREAM_TYPE, "media", aacLc))
         } else emptyList()
@@ -195,16 +205,7 @@ object AirPlayInfoPlist {
         ),
     )
 
-    /** The appearance keys [AirPlayConfig.declareAutomaticAppearance] adds to each display; 0 means automatic. */
-    private val AUTOMATIC_APPEARANCE_KEYS =
-        listOf("uiAppearanceMode", "uiAppearanceSetting", "mapAppearanceMode", "mapAppearanceSetting")
-
-    private fun displayEntry(
-        display: AirPlayDisplayConfig,
-        type: Int,
-        uuid: String,
-        declareAutomaticAppearance: Boolean,
-    ): Map<String, Any?> {
+    private fun displayEntry(display: AirPlayDisplayConfig, type: Int, uuid: String): Map<String, Any?> {
         val widthPhysical = AirPlayDisplaySettings.sanitizeReportedPhysicalMm(
             display.widthPhysicalMm ?: AirPlayDisplaySettings.DEFAULT_WIDTH_PHYSICAL_MM,
         )
@@ -227,27 +228,18 @@ object AirPlayInfoPlist {
             "features" to (display.features ?: (DISPLAY_FEATURE_HIGH_FIDELITY_TOUCH or DISPLAY_FEATURE_KNOBS)),
             "primaryInputDevice" to display.primaryInputDevice,
         )
-        // On by default since #346; a driver can turn it off for cars where CarPlay ignores setNightMode while they
-        // are declared (#1159).
-        if (declareAutomaticAppearance) AUTOMATIC_APPEARANCE_KEYS.forEach { entry[it] = 0 }
 
         // Several areas let the car move CarPlay between them (another dock edge, the head unit's split
         // screen) with updateViewArea, without reconnecting.
         val areas = display.viewAreas?.takeIf { it.isNotEmpty() }
-        val disableSafeArea = uuid == MAIN_UUID && display.mainDisplayDisableSafeArea
-        entry["viewAreas"] = areas?.map { areaDict(display, it, disableSafeArea) } ?: listOf(areaDict(display, null, disableSafeArea))
+        entry["viewAreas"] = areas?.map { areaDict(display, it) } ?: listOf(areaDict(display))
         entry["initialViewArea"] = if (areas == null) 0 else display.initialViewArea.coerceIn(0, areas.lastIndex)
-        if (uuid == MAIN_UUID && display.mainDisplayCornerMasks != null) entry["cornerMasks"] = display.mainDisplayCornerMasks
         if (areas != null && areas.size > 1) entry["viewAreaTransitionControl"] = true
         if (display.initialUrl != null) entry["initialURL"] = display.initialUrl
         return entry
     }
 
-    private fun areaDict(
-        display: AirPlayDisplayConfig,
-        area: AirPlayViewArea? = null,
-        disableSafeArea: Boolean = false,
-    ): Map<String, Any?> {
+    private fun areaDict(display: AirPlayDisplayConfig, area: AirPlayViewArea? = null): Map<String, Any?> {
         // The session SETUP response enables "viewAreas", so /info must always describe one.
         // A display without custom insets uses the full panel for both the view and safe areas; an
         // explicit area replaces the display's view insets and clips its safe area.
@@ -264,28 +256,26 @@ object AirPlayInfoPlist {
             "originYPixels" to view.top,
         )
         area?.dockEdge?.let { result["viewAreaStatusBarEdge"] = it }
-        if (!disableSafeArea) {
-            val displaySafe = display.safeArea ?: AirPlayInsets()
-            val clipped = if (area == null) displaySafe else AirPlayInsets(
-                top = maxOf(displaySafe.top, view.top),
-                bottom = maxOf(displaySafe.bottom, view.bottom),
-                left = maxOf(displaySafe.left, view.left),
-                right = maxOf(displaySafe.right, view.right),
-            )
-            // A valid saved mapping can lie wholly outside a smaller view area. In that case the
-            // intersection is empty: use this area's bounds instead of advertising negative/zero sizes.
-            val safe = if (area != null &&
-                (clipped.left + clipped.right >= width || clipped.top + clipped.bottom >= height)
-            ) view else clipped
-            val safeArea = linkedMapOf<String, Any?>(
-                "widthPixels" to (width - safe.left - safe.right),
-                "heightPixels" to (height - safe.top - safe.bottom),
-                "originXPixels" to safe.left,
-                "originYPixels" to safe.top,
-                "drawUIOutsideSafeArea" to (display.safeAreaDrawOutside ?: true),
-            )
-            result["safeArea"] = safeArea
-        }
+        val displaySafe = display.safeArea ?: AirPlayInsets()
+        val clipped = if (area == null) displaySafe else AirPlayInsets(
+            top = maxOf(displaySafe.top, view.top),
+            bottom = maxOf(displaySafe.bottom, view.bottom),
+            left = maxOf(displaySafe.left, view.left),
+            right = maxOf(displaySafe.right, view.right),
+        )
+        // A valid saved mapping can lie wholly outside a smaller view area. In that case the
+        // intersection is empty: use this area's bounds instead of advertising negative/zero sizes.
+        val safe = if (area != null &&
+            (clipped.left + clipped.right >= width || clipped.top + clipped.bottom >= height)
+        ) view else clipped
+        val safeArea = linkedMapOf<String, Any?>(
+            "widthPixels" to (width - safe.left - safe.right),
+            "heightPixels" to (height - safe.top - safe.bottom),
+            "originXPixels" to safe.left,
+            "originYPixels" to safe.top,
+            "drawUIOutsideSafeArea" to (display.safeAreaDrawOutside ?: true),
+        )
+        result["safeArea"] = safeArea
         return result
     }
 }

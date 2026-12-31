@@ -1,7 +1,6 @@
 package com.shilapi.xcertplay.airplay
 
 import org.junit.Assert.assertArrayEquals
-import org.junit.Assert.assertEquals
 import org.junit.Assert.assertSame
 import org.junit.Test
 
@@ -34,46 +33,52 @@ class ScreenCodecTest {
     }
 
     @Test
-    fun overflowingLengthPrefixesLeavePayloadUntouched() {
-        // A length such as 0x7FFFFFFF is a large positive Int: the old `offset + length` wrapped
-        // negative and reached readU32Be with a negative index. Sign-bit lengths become negative
-        // Ints. Any thrown exception fails the test, so these must return the original array intact.
-        val malformed =
-            listOf(
-                byteArrayOf(0x7F, 0xFF.toByte(), 0xFF.toByte(), 0xFF.toByte(), 0, 0, 0, 1),
-                byteArrayOf(0x80.toByte(), 0, 0, 0, 0, 0, 0, 1),
-                byteArrayOf(0xFF.toByte(), 0xFF.toByte(), 0xFF.toByte(), 0xFF.toByte(), 0, 0, 0, 1),
-            )
-        for (payload in malformed) {
-            val original = payload.copyOf()
-            assertSame(payload, ScreenCodec.lengthPrefixedToAnnexB(payload))
-            assertArrayEquals(original, payload)
-        }
+    fun anOverflowingNalLengthLeavesThePayloadUntouched() {
+        // 0x7FFFFFFF is a legal u32 on the wire. offset + nalLength used to wrap negative, pass the
+        // bounds check, and the next length read then indexed at a negative offset
+        // (ArrayIndexOutOfBoundsException), which escaped onMessage and closed the whole stream - the
+        // clear-frame branch made that reachable from any host on the link with a header plus a
+        // four-byte body.
+        val payload = byteArrayOf(0x7F, 0xFF.toByte(), 0xFF.toByte(), 0xFF.toByte(), 0, 0, 0, 0)
+        val original = payload.copyOf()
+
+        assertSame(payload, ScreenCodec.lengthPrefixedToAnnexB(payload))
+        assertArrayEquals(original, payload)
     }
 
     @Test
-    fun nalLengthExactlyFillsRemainingBytes() {
-        val nal = byteArrayOf(0x41, 0x02, 0x03, 0x04)
-        // The single NAL's length equals the bytes left after its 4-byte prefix; the strict
-        // `length > payload.size - offset` check must not reject this exact-fit boundary.
-        val payload = byteArrayOf(0, 0, 0, nal.size.toByte()) + nal
+    fun anOverflowingLengthAfterAValidNalAlsoLeavesThePayloadUntouched() {
+        // The realistic frame shape: the first NAL is well formed, the second declares 0x7FFFFFFF.
+        val payload =
+            byteArrayOf(0, 0, 0, 2, 0x40, 0x01) +
+                byteArrayOf(0x7F, 0xFF.toByte(), 0xFF.toByte(), 0xFF.toByte(), 0, 0, 0, 0)
+        val original = payload.copyOf()
 
-        val converted = ScreenCodec.lengthPrefixedToAnnexB(payload)
-
-        assertSame(payload, converted)
-        assertArrayEquals(byteArrayOf(0, 0, 0, 1) + nal, converted)
+        assertSame(payload, ScreenCodec.lengthPrefixedToAnnexB(payload))
+        assertArrayEquals(original, payload)
     }
 
-    @Test fun readsTheFrameTimeFromTheScreenHeader() {
-        val header = ByteArray(128)
-        // NTP 32.32 little-endian at byte 8: 3 s + 0x40000000/2^32 s = 3.25 s.
-        val raw = (3L shl 32) or 0x4000_0000L
-        for (i in 0 until 8) header[8 + i] = (raw ushr (8 * i)).toByte()
-        assertEquals(3_250_000_000L, ScreenCodec.senderNanos(header))
-        // One 1/60 s step, as the iPhone stamps consecutive main-screen frames.
-        val next = raw + 0x0444_4444L
-        for (i in 0 until 8) header[8 + i] = (next ushr (8 * i)).toByte()
-        assertEquals(16_666_666L, ScreenCodec.senderNanos(header) - 3_250_000_000L)
-        assertEquals(0L, ScreenCodec.senderNanos(ByteArray(12)))
+    @Test
+    fun aNalLengthPastTheEndOfThePayloadLeavesItUntouched() {
+        // The same branch without an overflow: the length fits an Int but not the payload.
+        val payload = byteArrayOf(0, 0, 0, 7, 0, 0, 0, 0)
+        val original = payload.copyOf()
+
+        assertSame(payload, ScreenCodec.lengthPrefixedToAnnexB(payload))
+        assertArrayEquals(original, payload)
+    }
+
+    @Test
+    fun aPooledBufferConvertsOnlyUpToTheFrameLength() {
+        val first = byteArrayOf(0x40, 0x01)
+        val frameLength = 4 + first.size
+        val buffer = byteArrayOf(0, 0, 0, first.size.toByte()) + first + ByteArray(8) { 0x7F }
+
+        val converted = ScreenCodec.lengthPrefixedToAnnexB(buffer, frameLength)
+
+        assertSame(buffer, converted)
+        assertArrayEquals(byteArrayOf(0, 0, 0, 1) + first, buffer.copyOf(frameLength))
+        // Bytes past the frame belong to a recycled buffer and must stay untouched.
+        assertArrayEquals(ByteArray(8) { 0x7F }, buffer.copyOfRange(frameLength, buffer.size))
     }
 }

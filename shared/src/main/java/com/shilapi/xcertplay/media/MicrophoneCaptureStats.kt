@@ -1,6 +1,5 @@
 package com.shilapi.xcertplay.media
 
-import android.media.MediaRecorder
 import com.shilapi.xcertplay.airplay.MicrophoneConfig
 
 internal enum class MicrophoneFailureStage {
@@ -14,12 +13,7 @@ internal class MicrophoneCaptureStats(
     private val report: (String) -> Unit,
     private val nowNs: () -> Long = System::nanoTime,
 ) {
-    private val type = typeAndSource(config.audioType).first
-    private val format = format(config)
-    private val streamRate = config.sampleRate
-    private var sourceLabel = typeAndSource(config.audioType).second
-    private var captureRateLabel = ""
-    private var metadata = metadata(config)
+    private val metadata = metadata(config)
     private var windowStart = nowNs()
     private var readStart = windowStart
     private var capturedBytes = 0L
@@ -33,31 +27,11 @@ internal class MicrophoneCaptureStats(
     private var sendErrors = 0L
     private var lastSentNs: Long? = null
     private var sendGapMaxNs = 0L
-    private var peakSample = 0
     private var routedDeviceType: Int? = null
 
     fun started(routeType: Int?) {
         routedDeviceType = routeType
         emit("Microphone: start $metadata routedDeviceType=${routeType ?: "unknown"}")
-    }
-
-    /**
-     * The source the recorder is built with: a call in the car's phone state records from VOICE_RECOGNITION,
-     * not the VOICE_COMMUNICATION its audio type suggests (#987). Call before the capture thread starts, or on
-     * that thread when it falls back to another source; [metadata] is not volatile.
-     */
-    fun useSource(source: Int) {
-        sourceLabel = sourceName(source)
-        metadata = "type=$type source=$sourceLabel $format$captureRateLabel"
-    }
-
-    /**
-     * The rate the recorder runs at when it is below the stream's: a call that recorded too slowly or silently is
-     * rebuilt at the vocoder's rate and upsampled (#1172). Like [useSource], only from the capture thread.
-     */
-    fun useCaptureRate(rate: Int) {
-        captureRateLabel = if (rate == streamRate) "" else " captureRate=$rate"
-        metadata = "type=$type source=$sourceLabel $format$captureRateLabel"
     }
 
     fun reading() { readStart = nowNs() }
@@ -69,19 +43,6 @@ internal class MicrophoneCaptureStats(
             count > 0 -> capturedBytes += count
             count == 0 -> zeroReads++
             else -> readErrors++
-        }
-    }
-
-    /**
-     * The loudest 16-bit little-endian sample sent in this window. Without it, a microphone that
-     * delivers silence and an uplink the iPhone discards looked the same in a report (#647).
-     */
-    fun level(pcm: ByteArray) {
-        var index = 0
-        while (index + 1 < pcm.size) {
-            val sample = (pcm[index].toInt() and 0xff) or (pcm[index + 1].toInt() shl 8)
-            peakSample = maxOf(peakSample, kotlin.math.abs(sample))
-            index += 2
         }
     }
 
@@ -99,79 +60,19 @@ internal class MicrophoneCaptureStats(
 
     fun sendFailed() { sendErrors++ }
 
-    /**
-     * Recording works again. [newRecorder] says whether the failed recorder was replaced; a new one also names
-     * the platform effects now enabled on its session and, on a call, whether DiPlay's echo canceller still runs.
-     */
-    fun restarted(
-        attempt: Int,
-        reason: String,
-        routeType: Int?,
-        newRecorder: Boolean = false,
-        platformEffects: String? = null,
-        diplayEchoCanceller: Boolean? = null,
-    ) {
-        emit("Microphone: recording restarted $metadata attempt=$attempt reason=$reason " +
-            "routedDeviceType=${routeType ?: "unknown"} recorder=${recorderKind(newRecorder)}" +
-            (platformEffects?.let { " platformEffects=$it" } ?: "") +
-            (diplayEchoCanceller?.let { " diplayEchoCanceller=${if (it) "on" else "off"}" } ?: ""))
-    }
-
-    /** One attempt to record again did not work; [state] is the recorder's recordingState, null when none was built. */
-    fun restartFailed(attempt: Int, reason: String, newRecorder: Boolean, state: Int?) {
-        emit("Microphone: recording restart failed $metadata attempt=$attempt reason=$reason " +
-            "recorder=${recorderKind(newRecorder)} recordingState=${state ?: "none"}")
-    }
-
-    /** Every attempt failed, so capture ends for this stream. */
-    fun recoveryEnded(attempts: Int) {
-        emit("Microphone: capture stopped $metadata reason=recording-failed attempts=$attempts")
-    }
-
-    /**
-     * A call's recorder source changed after the first one kept failing; see MicrophoneUplink. The effects the
-     * new recorder gets are on its 'recording restarted' line, since they are only known once it is built.
-     */
-    fun sourceFallback(from: Int, to: Int, failedRecorders: Int) {
-        emit("Microphone: source fallback type=$type from=${sourceName(from)} to=${sourceName(to)} " +
-            "failedRecorders=$failedRecorders")
-    }
-
-    /**
-     * The verdict of a call's [MicrophoneCaptureCheck] and what capture does about it: "keep" the recorder, or
-     * "rebuild" one from [nextSource] at [nextCaptureRate]. One line per check, with no audio and no addresses.
-     */
-    fun captureCheck(result: MicrophoneCaptureCheck.Result, nextSource: Int? = null, nextCaptureRate: Int? = null) {
-        val action = if (nextSource != null && nextCaptureRate != null) {
-            "rebuild nextSource=${sourceName(nextSource)} nextCaptureRate=$nextCaptureRate"
-        } else {
-            "keep"
-        }
-        emit("Microphone: capture check $metadata realtimePercent=${result.realtimePercent} " +
-            "peakDbfs=${peakDbfs(result.peak)} audioMode=${result.audioMode ?: "unknown"} " +
-            "verdict=${result.verdict.label} action=$action")
-    }
-
-    private fun recorderKind(newRecorder: Boolean) = if (newRecorder) "new" else "same"
-
     fun failure(stage: MicrophoneFailureStage, error: Throwable? = null, code: Int? = null) {
         emit(failureMessage(metadata, stage, error, code))
     }
 
-    /**
-     * [silence] is asked only for a window with no sound in it, for what else might explain it: a silent source
-     * alone cannot tell a head unit that mutes it from another app holding the microphone (#987).
-     */
-    fun flush(ended: Boolean = false, routeType: (() -> Int?)? = null, silence: (() -> String)? = null) {
+    fun flush(ended: Boolean = false, routeType: (() -> Int?)? = null) {
         val now = nowNs()
         if (!ended && now - windowStart < REPORT_INTERVAL_NS) return
         if (routeType != null) routedDeviceType = runCatching { routeType() }.getOrNull()
-        val silenceDetail = if (peakSample <= 0 && silence != null) runCatching { " " + silence() }.getOrDefault("") else ""
         emit("Microphone: stats $metadata routedDeviceType=${routedDeviceType ?: "unknown"} " +
             "captureBytes=$capturedBytes reads=$reads zeroReads=$zeroReads readErrors=$readErrors " +
             "readMaxMs=${readMaxNs / 1_000_000} encodedFrames=$encodedFrames " +
             "emptyEncodedFrames=$emptyEncodedFrames udpSent=$udpSent sendErrors=$sendErrors " +
-            "sendGapMaxMs=${sendGapMaxNs / 1_000_000} peakDbfs=${peakDbfs(peakSample)}$silenceDetail ended=$ended")
+            "sendGapMaxMs=${sendGapMaxNs / 1_000_000} ended=$ended")
         windowStart = now
         capturedBytes = 0
         reads = 0
@@ -183,7 +84,6 @@ internal class MicrophoneCaptureStats(
         udpSent = 0
         sendErrors = 0
         sendGapMaxNs = 0
-        peakSample = 0
     }
 
     private fun emit(message: String) { runCatching { report(message) } }
@@ -191,39 +91,14 @@ internal class MicrophoneCaptureStats(
     companion object {
         private const val REPORT_INTERVAL_NS = 5_000_000_000L
 
-        /** Whole dBFS of a 16-bit peak; "silent" when every sample was zero. */
-        internal fun peakDbfs(peak: Int): String =
-            if (peak <= 0) "silent" else Math.round(20 * kotlin.math.log10(peak / 32768.0)).toString()
-
-        private val SOURCE_NAMES = mapOf(
-            MediaRecorder.AudioSource.DEFAULT to "DEFAULT",
-            MediaRecorder.AudioSource.MIC to "MIC",
-            MediaRecorder.AudioSource.VOICE_UPLINK to "VOICE_UPLINK",
-            MediaRecorder.AudioSource.VOICE_DOWNLINK to "VOICE_DOWNLINK",
-            MediaRecorder.AudioSource.VOICE_CALL to "VOICE_CALL",
-            MediaRecorder.AudioSource.CAMCORDER to "CAMCORDER",
-            MediaRecorder.AudioSource.VOICE_RECOGNITION to "VOICE_RECOGNITION",
-            MediaRecorder.AudioSource.VOICE_COMMUNICATION to "VOICE_COMMUNICATION",
-            MediaRecorder.AudioSource.REMOTE_SUBMIX to "REMOTE_SUBMIX",
-            MediaRecorder.AudioSource.UNPROCESSED to "UNPROCESSED",
-            // Not public: the always-listening source of a car's own voice assistant.
-            1999 to "HOTWORD",
-        )
-
-        internal fun sourceName(source: Int): String = SOURCE_NAMES[source] ?: source.toString()
-
-        private fun typeAndSource(audioType: String): Pair<String, String> = when (audioType) {
-            "telephony" -> "telephony" to "VOICE_COMMUNICATION"
-            "speechrecognition" -> "speechrecognition" to "VOICE_RECOGNITION"
-            else -> "other" to "MIC"
-        }
-
-        private fun format(config: MicrophoneConfig): String = "codec=${config.codec.name} " +
-            "rate=${config.sampleRate} channels=${config.channels} frameMs=${config.frameMillis}"
-
         private fun metadata(config: MicrophoneConfig): String {
-            val (type, source) = typeAndSource(config.audioType)
-            return "type=$type source=$source ${format(config)}"
+            val (type, source) = when (config.audioType) {
+                "telephony" -> "telephony" to "VOICE_COMMUNICATION"
+                "speechrecognition" -> "speechrecognition" to "VOICE_RECOGNITION"
+                else -> "other" to "MIC"
+            }
+            return "type=$type source=$source codec=${config.codec.name} " +
+                "rate=${config.sampleRate} channels=${config.channels} frameMs=${config.frameMillis}"
         }
 
         private fun failureMessage(
@@ -233,7 +108,41 @@ internal class MicrophoneCaptureStats(
             code: Int?,
         ): String = "Microphone: failure $metadata stage=${stage.name} " +
             "error=${error?.javaClass?.simpleName?.replace(Regex("[^A-Za-z0-9_]"), "")?.take(64) ?: "none"} " +
+            "reason=${failureReason(error)} " +
             "code=${code ?: "none"}"
+
+        /**
+         * The failure's kind, from a fixed vocabulary — never its message.
+         *
+         * Measured on the car on 2026-10-13: the wired microphone failed with
+         * `stage=SOCKET_CREATION error=SocketException code=none`, and a bare class name cannot tell
+         * "the address is not bindable" from "lwIP ran out of sockets". This classifies the exception
+         * text into one of a closed set of tokens, so the reason is readable without ever putting the
+         * exception's own text (which can carry endpoints or keys) into the log -- the invariant
+         * `MicrophoneCaptureStatsTest` guards.
+         */
+        private fun failureReason(error: Throwable?): String {
+            val text = buildString {
+                append(error?.message ?: "")
+                append(' ')
+                append(error?.cause?.message ?: "")
+                append(' ')
+                append(error?.cause?.javaClass?.simpleName ?: "")
+            }.lowercase()
+            return when {
+                text.contains("scope id") -> "ipv6-scope-id-required"
+                text.contains("eaddrnotavail") || text.contains("errno 99") || text.contains("error=99") -> "addr-not-available"
+                text.contains("eaddrinuse") || text.contains("errno 98") || text.contains("error=98") -> "addr-in-use"
+                text.contains("enoprotoopt") || text.contains("errno 92") || text.contains("error=92") -> "no-proto-option"
+                text.contains("enfile") || text.contains("errno 23") || text.contains("error=23") -> "no-sockets"
+                text.contains("permission") || text.contains("eacces") || text.contains("errno 13") -> "permission-denied"
+                text.contains("network is unreachable") || text.contains("enetunreach") -> "network-unreachable"
+                text.contains("bind") -> "bind-failed"
+                text.contains("socket") -> "socket-failed"
+                text.isEmpty() || text.isBlank() -> "none"
+                else -> "unclassified"
+            }
+        }
 
         fun reportStartFailure(config: MicrophoneConfig, error: Throwable, report: (String) -> Unit) {
             runCatching { report(failureMessage(metadata(config), MicrophoneFailureStage.START, error, null)) }

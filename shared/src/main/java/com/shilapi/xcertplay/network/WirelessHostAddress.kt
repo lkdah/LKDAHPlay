@@ -12,7 +12,9 @@ internal fun wirelessHostAddress(addresses: List<InetAddress>, interfaceIndex: I
     return selected
 }
 
-/** Station LAN discovery must cover IPv4 multicast as well as scoped link-local IPv6. */
+/**
+ * Station LAN discovery must cover IPv4 multicast as well as scoped link-local IPv6.
+ */
 internal fun existingWifiHostAddresses(addresses: List<InetAddress>, interfaceIndex: Int): List<InetAddress> {
     val ipv4 = addresses.firstOrNull {
         it is Inet4Address && !it.isLoopbackAddress && !it.isLinkLocalAddress &&
@@ -29,31 +31,15 @@ internal fun existingWifiHostAddresses(addresses: List<InetAddress>, interfaceIn
 }
 
 /**
- * The addresses wireless StartSession offers the iPhone. Without [offerAll] that is [published]
- * alone, one family per attempt. With it, [published] still comes first, so the family choice and
- * its flip decide the first entry; the other [served] addresses, which are the ones with a
- * listener, follow when an iPhone can reach them. The scope id never goes on the wire, so a
- * scoped and an unscoped copy of one address are one entry.
+ * Every address a hotspot interface should advertise, primary first.
+ *
+ * Advertising one family only is not enough: an IPv6-only advertisement leaves many iPhones unable
+ * to discover `_carplay-ctrl._tcp` at all, which looks like being stuck on "Opening CarPlay"
+ * (upstream #253 / f2dab427). The list is never empty, so a failed interface enumeration still
+ * publishes the address the reservation selected.
  */
-internal fun startSessionHostAddresses(
-    published: InetAddress,
-    served: List<InetAddress>,
-    offerAll: Boolean,
-): List<InetAddress> {
-    if (!offerAll) return listOf(published)
-    val others = served.filter {
-        (it !is Inet6Address || it.scopeId != 0) && HotspotAddressPolicy.select(listOf(it)) != null
-    }
-    return (listOf(published) + others).distinctBy { it.hostAddress?.substringBefore('%') ?: it }
-}
-
-/**
- * What the "wireless endpoint" line of a report says about [offered]: families in order, never an
- * address. [offerAll] is part of it because one family alone does not show whether the driver opted
- * in: Wi-Fi Direct starts with a single listener address, so there is nothing more to offer.
- */
-internal fun startSessionAddressSummary(offered: List<InetAddress>, offerAll: Boolean): String {
-    val families = offered.map { if (it is Inet6Address) HotspotAddressPolicy.FAMILY_IPV6 else HotspotAddressPolicy.FAMILY_IPV4 }
-    return "addressCount=${offered.size} family=${families.firstOrNull() ?: "none"} " +
-        "families=${families.joinToString(",")} offerAll=$offerAll"
-}
+internal fun hotspotAdvertisedAddresses(
+    addresses: List<InetAddress>,
+    interfaceIndex: Int,
+    primary: InetAddress,
+): List<InetAddress> = existingWifiHostAddresses(addresses, interfaceIndex).ifEmpty { listOf(primary) }

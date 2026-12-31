@@ -1,12 +1,14 @@
 package com.shilapi.xcertplay.airplay
 
+import com.shilapi.xcertplay.transport.DuplexServer
+import com.shilapi.xcertplay.transport.DuplexSocket
+import com.shilapi.xcertplay.transport.KernelSessionNetwork
+import com.shilapi.xcertplay.transport.StreamNetwork
 import java.io.Closeable
 import java.io.OutputStream
 import java.net.InetAddress
-import java.net.InetSocketAddress
-import java.net.ServerSocket
-import java.net.Socket
 import java.util.concurrent.atomic.AtomicBoolean
+import com.shilapi.xcertplay.compat.WorkerThreads
 
 /**
  * The "CarPlayVideo Settings App" data stream (type 130, [VideoInCar.SETTINGS_CHANNEL_UUID]) the iPhone
@@ -19,28 +21,26 @@ import java.util.concurrent.atomic.AtomicBoolean
 class VideoSettingsChannel(
     private val readKey: ByteArray,
     private val writeKey: ByteArray,
-    private val expectedPeer: InetAddress,
+    /** The listener comes from here so the wired path can run on a userspace stack. */
+    private val network: StreamNetwork = KernelSessionNetwork,
     private val log: (String) -> Unit,
 ) : Closeable {
     private val closed = AtomicBoolean(false)
-    private var server: ServerSocket? = null
-    private var socket: Socket? = null
+    private var server: DuplexServer? = null
+    private var socket: DuplexSocket? = null
     private var readCounter = 0L
     private var writeCounter = 0L
 
     fun listen(bindAddress: InetAddress): Int {
-        val bound = ServerSocket().apply {
-            reuseAddress = true
-            bind(InetSocketAddress(bindAddress, 0))
-        }
+        val bound = network.listen(bindAddress, port = 0, reuseAddress = true)
         server = bound
-        Thread({ accept(bound) }, "diplay-video-settings").apply { isDaemon = true }.start()
+        WorkerThreads.create({ accept(bound) }, "diplay-video-settings").apply { isDaemon = true }.start()
         return bound.localPort
     }
 
-    private fun accept(bound: ServerSocket) {
+    private fun accept(bound: DuplexServer) {
         try {
-            val accepted = bound.acceptFrom(expectedPeer) { log("video settings channel rejected sender outside the control session") }
+            val accepted = bound.accept()
             socket = accepted
             log("video settings channel connected")
             run(accepted)
@@ -51,9 +51,9 @@ class VideoSettingsChannel(
         }
     }
 
-    private fun run(sock: Socket) {
-        val input = sock.getInputStream()
-        val output = sock.getOutputStream()
+    private fun run(sock: DuplexSocket) {
+        val input = sock.inputStream
+        val output = sock.outputStream
         val buffer = ByteArray(16 * 1024)
         var ciphertext = ByteArray(0)
         var plaintext = ByteArray(0)
@@ -77,13 +77,27 @@ class VideoSettingsChannel(
         }
     }
 
-    private fun handlePackages(buffer: ByteArray, output: OutputStream): ByteArray {
+    /**
+     * Consumes every complete package in [buffer] and returns the tail that is not one yet.
+     *
+     * Internal rather than private so the package framing can be exercised without a socket: the
+     * slice below reads bytes 20..28 of the package, which is the part that used to be able to run
+     * off the end of a short package.
+     */
+    internal fun handlePackages(buffer: ByteArray, output: OutputStream): ByteArray {
         var offset = 0
         while (buffer.size - offset >= HEADER) {
             val size = u32(buffer, offset)
             if (size < HEADER || size > MAX_PACKAGE) throw IllegalStateException("bad package size $size")
             if (buffer.size - offset < size) break
-            if (ascii(buffer, offset + 4, 12) == "sync") reply(output, buffer.copyOfRange(offset + 20, offset + 28))
+            if (ascii(buffer, offset + 4, 12) == "sync") {
+                // The reply echoes the 8-byte sequence number at offset 20..28, so the declared size
+                // must cover SEQUENCE_END bytes. HEADER (the full package header reply() writes) is
+                // larger, which is what already rejects a 20..27-byte package above; this check keeps
+                // the slice inside the package if HEADER is ever lowered below the fields it reads.
+                if (size < SEQUENCE_END) throw IllegalStateException("sync package too short: $size")
+                reply(output, buffer.copyOfRange(offset + SEQUENCE_OFFSET, offset + SEQUENCE_END))
+            }
             offset += size
         }
         return buffer.copyOfRange(offset, buffer.size)
@@ -93,7 +107,7 @@ class VideoSettingsChannel(
         val header = ByteArray(HEADER)
         header[3] = HEADER.toByte()
         "rply".toByteArray(Charsets.US_ASCII).copyInto(header, 4)
-        seq.copyInto(header, 20)
+        seq.copyInto(header, SEQUENCE_OFFSET)
         val aad = byteArrayOf((header.size and 0xff).toByte(), (header.size shr 8).toByte())
         val sealed = AirPlayCrypto.chachaSeal(writeKey, AirPlayCrypto.nonce64(writeCounter++), header, aad)
         output.write(aad + sealed)
@@ -115,6 +129,13 @@ class VideoSettingsChannel(
 
     private companion object {
         const val HEADER = 32
+
+        /** Offset of the 8-byte sequence number that "sync" and "rply" exchange. */
+        const val SEQUENCE_OFFSET = 20
+
+        /** First byte past the sequence number: the last field [handlePackages] reads. */
+        const val SEQUENCE_END = SEQUENCE_OFFSET + 8
+
         const val TAG = 16
         const val MAX_PACKAGE = 8 * 1024 * 1024
     }

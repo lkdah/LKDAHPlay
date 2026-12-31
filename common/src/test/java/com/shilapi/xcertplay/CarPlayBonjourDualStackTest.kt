@@ -6,11 +6,11 @@ import com.shilapi.xcertplay.airplay.AirPlayConfig
 import com.shilapi.xcertplay.airplay.AirPlayDisplayConfig
 import com.shilapi.xcertplay.airplay.AirPlayIdentity
 import com.shilapi.xcertplay.network.CarPlayBonjour
-import com.shilapi.xcertplay.network.CarPlayVpnService
+import com.shilapi.xcertplay.network.CarPlayListenerService
 import com.shilapi.xcertplay.airplay.AirPlaySessionListener
 import com.shilapi.xcertplay.airplay.AirPlayMediaHandler
 import com.shilapi.xcertplay.airplay.PairingStore
-import java.net.ServerSocket
+import com.shilapi.xcertplay.transport.DuplexServer
 import java.io.IOException
 import java.net.Inet6Address
 import java.net.InetAddress
@@ -47,27 +47,6 @@ class CarPlayBonjourDualStackTest {
         `when`(lock.isHeld).thenReturn(true)
     }
 
-    @Test fun localHostNamesAreAvailableBeforeJmDnsStartsForBothFamilies() {
-        setup()
-        val hostName = "carplay-020000000002"
-        val received = mutableListOf<InetAddress>()
-        mockStatic(JmDNS::class.java).use { factory ->
-            factory.`when`<JmDNS> { JmDNS.create(any(InetAddress::class.java), eq(hostName)) }
-                .thenAnswer { invocation ->
-                    val address = invocation.getArgument<InetAddress>(0)
-                    // toString does not query DNS; check the cached name before reading hostName.
-                    assertEquals("$hostName/${address.hostAddress}", address.toString())
-                    assertEquals(hostName, address.hostName)
-                    received.add(address)
-                    mock(JmDNS::class.java)
-                }
-            CarPlayBonjour(context, config, identity, ipv4.hostAddress, true,
-                additionalAddresses = listOf(ipv6)).use { it.start() }
-        }
-        assertEquals(listOf(ipv4, ipv6), received)
-        assertEquals(ipv6.scopeId, (received[1] as Inet6Address).scopeId)
-    }
-
     @Test fun publishesAndBrowsesBothFamiliesAndClosesBothRegistries() {
         setup()
         val v4 = mock(JmDNS::class.java)
@@ -93,25 +72,6 @@ class CarPlayBonjourDualStackTest {
         }
     }
 
-    // #294: an Android without a Wi-Fi service has no multicast lock to take, and discovery still has to start.
-    @Test fun publishesWithoutAWifiService() {
-        `when`(context.applicationContext).thenReturn(context)
-        assertNull(context.getSystemService(WifiManager::class.java))
-        val dns = mock(JmDNS::class.java)
-        `when`(dns.inetAddress).thenReturn(ipv4)
-        mockStatic(JmDNS::class.java).use { factory ->
-            factory.`when`<JmDNS> { JmDNS.create(ipv4, "carplay-020000000002") }.thenReturn(dns)
-            val bonjour = CarPlayBonjour(context, config, identity, ipv4.hostAddress, true)
-            bonjour.start()
-            assertTrue(bonjour.diagnosticSnapshot().contains("mdnsFamilies=IPv4"))
-            verify(dns).registerService(any(ServiceInfo::class.java))
-            verify(dns).addServiceListener(eq("_carplay-ctrl._tcp.local."), any(ServiceListener::class.java))
-            bonjour.close()
-            verify(dns).close()
-        }
-        verifyNoInteractions(wifi, lock)
-    }
-
     @Test fun registryAddressControlsFamilyEvenWhenDeprecatedInterfaceReturnsTheOtherFamily() {
         setup()
         val dns = mock(JmDNS::class.java)
@@ -135,14 +95,14 @@ class CarPlayBonjourDualStackTest {
     }
 
     @Test fun dualLanThenSingleP2pThenDualLanServesAirPlayInfo() {
-        val controller = Robolectric.buildService(CarPlayVpnService::class.java).create()
+        val controller = Robolectric.buildService(CarPlayListenerService::class.java).create()
         val events = java.util.concurrent.CopyOnWriteArrayList<String>()
         var activeSessions = 0
         try {
             val service = controller.get()
             for (extras in listOf(listOf(InetAddress.getByName("127.0.0.1")), emptyList(),
                                   listOf(InetAddress.getByName("127.0.0.1")))) {
-                assertEquals(CarPlayVpnService.AttachResult.Started, service.attachWireless(
+                assertEquals(CarPlayListenerService.AttachResult.Started, service.attachWireless(
                     InetAddress.getByName("::1"), config.copy(port = 0), identity, PairingStore(), null,
                     object : AirPlaySessionListener {
                         override fun onDebugLog(message: String) { events.add(message) }
@@ -204,15 +164,15 @@ class CarPlayBonjourDualStackTest {
     }
 
     @Test fun serviceDetachesBothSamePortListenersOnAndroid10() {
-        val controller = Robolectric.buildService(CarPlayVpnService::class.java).create()
+        val controller = Robolectric.buildService(CarPlayListenerService::class.java).create()
         try {
             val service = controller.get()
-            assertEquals(CarPlayVpnService.AttachResult.Started, service.attachWireless(
+            assertEquals(CarPlayListenerService.AttachResult.Started, service.attachWireless(
                 InetAddress.getByName("::1"), config.copy(port = 0), identity, PairingStore(), null,
                 object : AirPlaySessionListener {}, object : AirPlayMediaHandler {},
                 listOf(InetAddress.getByName("127.0.0.1"))))
-            val primary = ReflectionHelpers.getField<ServerSocket>(service, "serverSocket")
-            val extra = ReflectionHelpers.getField<List<ServerSocket>>(service, "additionalServers").single()
+            val primary = ReflectionHelpers.getField<DuplexServer>(service, "serverSocket")
+            val extra = ReflectionHelpers.getField<List<DuplexServer>>(service, "additionalServers").single()
             assertEquals(primary.localPort, extra.localPort)
             service.detach()
             assertTrue(primary.isClosed)

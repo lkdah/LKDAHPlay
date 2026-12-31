@@ -1,64 +1,78 @@
 package com.shilapi.xcertplay.airplay
 
 import android.util.Log
+import com.shilapi.xcertplay.transport.DuplexServer
+import com.shilapi.xcertplay.transport.DuplexSocket
+import com.shilapi.xcertplay.transport.KernelSessionNetwork
+import com.shilapi.xcertplay.transport.StreamNetwork
 import java.io.Closeable
-import java.io.IOException
 import java.io.InputStream
 import java.net.InetAddress
-import java.net.InetSocketAddress
-import java.net.ServerSocket
-import java.net.Socket
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import com.shilapi.xcertplay.compat.WorkerThreads
 
-enum class VideoCodec { H264, H265 }
+/** CS11 / this project decodes H.264 only: the ROM's VPU decodes HEVC in software, so H.265 is not offered. */
+enum class VideoCodec { H264 }
 
 /**
  * Receives one CarPlay screen stream on a TCP data port.
  *
  * Each message is a 128-byte AirPlayScreenHeader followed by a body: a clear VideoConfig
- * (avcC/hvcC) or a ChaCha20-Poly1305 sealed VideoFrame. The key is the DataStream output key
+ * (avcC) or a ChaCha20-Poly1305 sealed VideoFrame. The key is the DataStream output key
  * and the per-frame nonce is an 8-byte little-endian counter.
  */
 class ScreenStream(
     private val key: ByteArray,
-    private val expectedPeer: InetAddress,
     private val onDiagnostic: (String) -> Unit = {},
+    /** The listener comes from here so the wired path can run on a userspace stack. */
+    private val network: StreamNetwork = KernelSessionNetwork,
+    /** Only this peer may deliver frames; null keeps the previous accept-any behaviour. */
+    private val expectedPeer: InetAddress? = null,
 ) : Closeable {
     interface Listener {
         fun onCodec(codec: VideoCodec) {}
         fun onConfig(codecData: ByteArray) {}
         fun onFrame(naluBytes: ByteArray) {}
+
         /**
-         * A frame with the iPhone's frame time ([senderNanos], from the header) and when its body finished
-         * arriving ([arrivalNanos], System.nanoTime). Listeners that do not pace frames ignore both.
+         * The same frame as [onFrame], but its bytes live in a pooled buffer: the implementation must
+         * call [OwnedVideoFrame.close] once it no longer needs them. The default copy keeps
+         * byte-array-only listeners working unchanged.
          */
-        fun onFrame(naluBytes: ByteArray, senderNanos: Long, arrivalNanos: Long) = onFrame(naluBytes)
+        fun onOwnedFrame(frame: OwnedVideoFrame) {
+            try {
+                onFrame(frame.copyOfBytes())
+            } finally {
+                frame.close()
+            }
+        }
+
         fun onClosed(cause: Throwable?) {}
     }
 
     private val closed = AtomicBoolean(false)
     private val frameCounter = AtomicLong(0)
     private val firstFrameLogged = AtomicBoolean(false)
-    private var server: ServerSocket? = null
-    private var socket: Socket? = null
+
+    /** One report per stream for a short AEAD write, which is a bug rather than a wire condition. */
+    private val plaintextMismatchLogged = AtomicBoolean(false)
+    private var server: DuplexServer? = null
+    private var socket: DuplexSocket? = null
     private var thread: Thread? = null
     @Volatile private var listener: Listener = object : Listener {}
 
-    /**
-     * Why the stream ended, for the diagnostic report: one of the [StreamEndDiagnostics] screen
-     * reasons. Set just before [Listener.onClosed]; null while the stream runs and when DiPlay closed it.
-     */
-    @Volatile var endReason: String? = null
-        private set
-
     fun listen(listener: Listener): Int {
         this.listener = listener
-        val bound = ServerSocket()
-        bound.reuseAddress = true
-        bound.bind(InetSocketAddress(InetAddress.getByName("::"), 0))
+        val bound = network.listen(serverBindAddress(), port = 0, reuseAddress = true)
         server = bound
-        thread = Thread({ accept(bound) }, "airplay-screen").apply { isDaemon = true; start() }
+        thread = WorkerThreads.create({
+            // Geely H52's Android 4.3 port runs its video receive/decode threads at -8 rather than
+            // the -4 used here; the car session A/Bs whether the extra step helps on this SoC
+            // (diplay.video_priority below reverts it without a rebuild). Audio stays at -19.
+            android.os.Process.setThreadPriority(VideoThreadPriority.current())
+            accept(bound)
+        }, "airplay-screen").apply { isDaemon = true; start() }
         return bound.localPort
     }
 
@@ -69,122 +83,226 @@ class ScreenStream(
         thread?.interrupt()
     }
 
-    private fun accept(bound: ServerSocket) {
+    private fun accept(bound: DuplexServer) {
         try {
-            val accepted = bound.acceptFrom(expectedPeer) { onDiagnostic("Video: rejected sender outside the control session") }
+            val accepted = bound.accept()
+            val peer = accepted.remoteSocketAddress?.address
+            if (expectedPeer != null && peer != expectedPeer) {
+                // The data port is reachable before pairing; only the paired phone may stream.
+                onDiagnostic("video socket rejected peer=$peer expected=$expectedPeer")
+                accepted.close()
+                return
+            }
             socket = accepted
+            // CS11: TCP flow control is our only throttle on the phone's video sender. A big
+            // receive window lets it dump multi-megabit bursts into the NCM link, and those
+            // bursts are what evict the audio datagrams (Udp6InErrors spikes while scrolling).
+            // 64 KiB keeps the pipe full while pacing the sender; VideoReceiveWindow lets a
+            // prop override it so one ignition window can compare values (see its KDoc).
+            val windowBytes = VideoReceiveWindow.current()
+            runCatching { accepted.receiveBufferSize = windowBytes }
+            runCatching { accepted.tcpNoDelay = true }
+            onDiagnostic(
+                "video socket accepted rcvbuf=${runCatching { accepted.receiveBufferSize }.getOrDefault(0)}" +
+                    " requested=$windowBytes",
+            )
             run(accepted)
         } catch (error: Exception) {
-            if (!closed.get()) {
-                // run() has already given the reason when this is its own onClosed call throwing.
-                if (endReason == null) endReason = StreamEndDiagnostics.screenAcceptFailed(error)
-                listener.onClosed(error)
-            }
+            if (!closed.get()) listener.onClosed(error)
         }
     }
 
-    private fun run(sock: Socket) {
+    private fun run(sock: DuplexSocket) {
         var failure: Throwable? = null
-        var reason = StreamEndDiagnostics.screenPeerEof()
         val stats = StreamReceiveStats("video", onDiagnostic)
+        // CS11: one receive thread, so one header buffer and one body buffer are reused; the plaintext
+        // goes into a pooled frame that the decoder thread releases after feeding the codec
+        // (see docs/_digest/41 §9 - this replaced two multi-kilobyte allocations per frame).
+        val frames = VideoFramePool()
         try {
-            val input = sock.getInputStream()
+            val input = sock.inputStream
+            val header = ByteArray(HEADER_LEN)
+            var body = ByteArray(0)
             while (!closed.get()) {
                 stats.reading()
-                val header = ByteArray(HEADER_LEN)
-                val headerBytes = readFully(input, header)
-                if (headerBytes < HEADER_LEN) {
-                    if (headerBytes > 0) reason = StreamEndDiagnostics.screenPeerEofInside("header", headerBytes, HEADER_LEN)
-                    break
-                }
+                if (!readFully(input, header, 0, HEADER_LEN)) break
                 val bodySize = readU32Le(header, 0)
-                // A size of 2 GiB or more reads as negative.
-                if (bodySize < 0 || bodySize > MAX_BODY) {
-                    reason = StreamEndDiagnostics.screenBodySizeOutOfRange(bodySize, MAX_BODY)
-                    break
+                if (bodySize > MAX_BODY) break
+                val opcode = header[OPCODE_OFFSET].toInt() and 0xff
+                if (opcode == OP_VIDEO_FRAME && bodySize >= ScreenCodec.TAG_SIZE) {
+                    // CS11: read the sealed frame straight into the pooled buffer and open it in place.
+                    // The old path read into the reused `body` array and then decrypted into a second
+                    // buffer, i.e. two 1.3 MB copies per frame at 720p; this keeps one.
+                    val frame = frames.acquire(bodySize)
+                    if (!readFully(input, frame.bytes, 0, bodySize)) {
+                        frame.close()
+                        break
+                    }
+                    frame.length = bodySize - ScreenCodec.TAG_SIZE
+                    stats.received(HEADER_LEN + bodySize)
+                    onSealedFrame(header, frame)
+                    stats.processed()
+                } else {
+                    if (body.size < bodySize) body = ByteArray(bodySize)
+                    if (!readFully(input, body, 0, bodySize)) break
+                    stats.received(HEADER_LEN + bodySize)
+                    onMessage(header, body, bodySize, frames)
+                    stats.processed()
                 }
-                val body = ByteArray(bodySize)
-                val bodyBytes = readFully(input, body)
-                if (bodyBytes < bodySize) {
-                    reason = StreamEndDiagnostics.screenPeerEofInside("body", bodyBytes, bodySize)
-                    break
-                }
-                val arrivalNanos = System.nanoTime()
-                stats.received(HEADER_LEN + bodySize)
-                onMessage(header, body, stats, arrivalNanos)
-                stats.processed()
             }
-        } catch (error: FrameDecryptException) {
-            failure = error.error
-            reason = StreamEndDiagnostics.screenDecryptFailed(error.frame, error.bodySize, error.error)
-        } catch (error: IOException) {
-            failure = error
-            reason = StreamEndDiagnostics.screenSocketError(error)
         } catch (error: Exception) {
             failure = error
-            reason = StreamEndDiagnostics.screenReceiveError(error)
-        } catch (error: Throwable) {
-            // An Error (out of memory for a large body, or one thrown inside the sink) is not the iPhone's EOF.
-            failure = error
-            reason = StreamEndDiagnostics.screenReceiveError(error)
-            throw error
         } finally {
             stats.flush(ended = true)
+            frames.close()
             if (socket === sock) socket = null
             safeClose(sock)
-            if (!closed.get()) {
-                endReason = reason
-                listener.onClosed(failure)
-            }
+            if (!closed.get()) listener.onClosed(failure)
         }
     }
 
-    private fun onMessage(header: ByteArray, body: ByteArray, stats: StreamReceiveStats, arrivalNanos: Long) {
+    /**
+     * Opens a sealed frame that was read straight into [frame]'s buffer, in place.
+     *
+     * The ciphertext occupies `[0, frame.length + TAG_SIZE)` and the plaintext is written back over
+     * it: the audio path already decrypts in place in its reused wire buffer, so the same overlap is
+     * supported by both the native and the BouncyCastle backend.
+     */
+    private fun onSealedFrame(header: ByteArray, frame: OwnedVideoFrame) {
+        val sealedLength = frame.length + ScreenCodec.TAG_SIZE
+        val plaintextLength = try {
+            AirPlayCrypto.chachaOpenInto(
+                key = key,
+                nonce = AirPlayCrypto.nonce64(frameCounter.get()),
+                ciphertextAndTag = frame.bytes,
+                ciphertextOffset = 0,
+                ciphertextLength = sealedLength,
+                aad = header,
+                aadOffset = 0,
+                aadLength = HEADER_LEN,
+                output = frame.bytes,
+                outputOffset = 0,
+            )
+        } catch (error: Throwable) {
+            frame.close()
+            throw error
+        }
+        // Every nonce belongs to the sender's sequence, so the counter advances even when the check
+        // below rejects the frame.
+        frameCounter.incrementAndGet()
+        if (plaintextLength != frame.length) {
+            // A short write would leave the tail of this recycled buffer holding bytes from the frame
+            // that used it last, and the decoder would read them as this frame. Drop the frame and
+            // report once so a flood of frames cannot flood the log.
+            frame.close()
+            if (plaintextMismatchLogged.compareAndSet(false, true)) {
+                onDiagnostic(
+                    "video frame plaintext mismatch expected=${frame.length} " +
+                        "actual=$plaintextLength sealed=$sealedLength",
+                )
+            }
+            return
+        }
+        if (firstFrameLogged.compareAndSet(false, true)) {
+            Log.i(
+                TAG,
+                "video first decrypted frame sealed=$sealedLength plain=${frame.length} " +
+                    "head=${frame.bytes.hexPrefix(minOf(16, frame.length))}",
+            )
+        }
+        ScreenCodec.lengthPrefixedToAnnexB(frame.bytes, frame.length)
+        try {
+            listener.onOwnedFrame(frame)
+        } catch (error: Throwable) {
+            // The listener never took ownership, so return the buffer before propagating.
+            frame.close()
+            throw error
+        }
+    }
+
+    private fun onMessage(header: ByteArray, body: ByteArray, bodySize: Int, frames: VideoFramePool) {
         when (header[OPCODE_OFFSET].toInt() and 0xff) {
             OP_VIDEO_FRAME -> {
-                if (body.size < ScreenCodec.TAG_SIZE) return
-                val start = System.nanoTime()
-                val counter = frameCounter.get()
-                val payload = try {
-                    ScreenCodec.decryptFrame(key, counter, header, body)
-                } catch (error: Exception) {
-                    throw FrameDecryptException(counter, body.size, error)
+                if (bodySize < ScreenCodec.TAG_SIZE) {
+                    // A clear (unsealed) frame; rare. The reused body buffer must not escape, so copy.
+                    listener.onFrame(ScreenCodec.lengthPrefixedToAnnexB(body.copyOf(bodySize)))
+                    return
                 }
-                stats.decrypted(System.nanoTime() - start, body.size)
+                val frame = frames.acquire(bodySize - ScreenCodec.TAG_SIZE)
+                val plaintextLength = try {
+                    AirPlayCrypto.chachaOpenInto(
+                        key = key,
+                        nonce = AirPlayCrypto.nonce64(frameCounter.get()),
+                        ciphertextAndTag = body,
+                        ciphertextOffset = 0,
+                        ciphertextLength = bodySize,
+                        aad = header,
+                        aadOffset = 0,
+                        aadLength = HEADER_LEN,
+                        output = frame.bytes,
+                        outputOffset = 0,
+                    )
+                } catch (error: Throwable) {
+                    frame.close()
+                    throw error
+                }
+                // The frame was acquired for exactly bodySize - TAG_SIZE bytes, and every nonce
+                // belongs to the sender's sequence, so the counter advances even when the check
+                // below rejects the frame.
                 frameCounter.incrementAndGet()
+                if (plaintextLength != frame.length) {
+                    // A short write would leave the tail of this recycled buffer holding bytes from
+                    // the frame that used it last, and the decoder would read them as this frame
+                    // (the audio path refuses the same mismatch). Drop the frame instead of decoding
+                    // stale video, and report once so a flood of frames cannot flood the log.
+                    frame.close()
+                    if (plaintextMismatchLogged.compareAndSet(false, true)) {
+                        onDiagnostic(
+                            "video frame plaintext mismatch expected=${frame.length} " +
+                                "actual=$plaintextLength sealed=$bodySize",
+                        )
+                    }
+                    return
+                }
                 if (firstFrameLogged.compareAndSet(false, true)) {
                     Log.i(
                         TAG,
-                        "video first decrypted frame sealed=${body.size} plain=${payload.size} " +
-                        "head=${payload.hexPrefix(16)} chacha=${AirPlayCrypto.chachaImplementation}",
+                        "video first decrypted frame sealed=$bodySize plain=${frame.length} " +
+                            "head=${frame.bytes.hexPrefix(minOf(16, frame.length))}",
                     )
-                    // The line above stays in logcat; the report says which cipher its decrypt times measure (#1177).
-                    onDiagnostic("Video: decryption chacha=${AirPlayCrypto.chachaImplementation}")
                 }
-                listener.onFrame(ScreenCodec.lengthPrefixedToAnnexB(payload), ScreenCodec.senderNanos(header), arrivalNanos)
+                ScreenCodec.lengthPrefixedToAnnexB(frame.bytes, frame.length)
+                try {
+                    listener.onOwnedFrame(frame)
+                } catch (error: Throwable) {
+                    // The listener never took ownership, so return the buffer before propagating.
+                    frame.close()
+                    throw error
+                }
             }
             OP_VIDEO_CONFIG -> {
-                val (codec, codecData) = ScreenCodec.detectConfig(body)
-                Log.i(TAG, "video codec config codec=$codec body=${body.size} data=${codecData.size}")
+                // The decoder (and any mirrored decoder) retains the config data, so it must not point
+                // into the reused body buffer.
+                val config = body.copyOf(bodySize)
+                val (codec, codecData) = ScreenCodec.detectConfig(config)
+                Log.i(TAG, "video codec config codec=$codec body=${config.size} data=${codecData.size}")
                 listener.onCodec(codec)
                 listener.onConfig(codecData)
             }
         }
     }
 
-    /** Fills [output]; returns how many bytes arrived, fewer than its size when the peer closed the stream. */
-    private fun readFully(input: InputStream, output: ByteArray): Int {
-        var offset = 0
-        while (offset < output.size) {
-            val read = input.read(output, offset, output.size - offset)
-            if (read < 0) break
-            offset += read
+    /** Reads exactly [length] bytes into [buffer] at [offset]; false at end of stream. */
+    private fun readFully(input: InputStream, buffer: ByteArray, offset: Int, length: Int): Boolean {
+        if (length < 0) return false
+        var read = 0
+        while (read < length) {
+            val count = input.read(buffer, offset + read, length - read)
+            if (count < 0) return false
+            read += count
         }
-        return offset
+        return true
     }
-
-    /** A sealed frame that did not open, with what the report may show about it: no contents. */
-    private class FrameDecryptException(val frame: Long, val bodySize: Int, val error: Exception) : Exception(error)
 
     private companion object {
         const val TAG = "xcertplay-usb"
@@ -199,24 +317,11 @@ class ScreenStream(
 private fun ByteArray.hexPrefix(length: Int): String =
     take(length).joinToString("") { "%02x".format(it.toInt() and 0xff) }
 
-/** Extracts the avcC/hvcC codec-data record from a VideoConfig payload. */
+/** Extracts the avcC codec-data record from a VideoConfig payload. */
 object ScreenCodec {
-    /**
-     * The frame time in a screen header: bytes 8..15, a little-endian NTP 32.32 value, in nanoseconds.
-     * On a Tang with iOS 27 consecutive main-screen frames are exactly 1/60 s apart (1/30 s on the
-     * cluster stream), and skipped frames leave whole multiples.
-     */
-    fun senderNanos(header: ByteArray): Long {
-        if (header.size < SENDER_TIME_OFFSET + 8) return 0L
-        var raw = 0L
-        for (index in 7 downTo 0) raw = (raw shl 8) or (header[SENDER_TIME_OFFSET + index].toLong() and 0xff)
-        return (raw ushr 32) * 1_000_000_000L + ((raw and 0xffff_ffffL) * 1_000_000_000L ushr 32)
-    }
-
-    private const val SENDER_TIME_OFFSET = 8
-
     fun decryptFrame(key: ByteArray, counter: Long, header: ByteArray, body: ByteArray): ByteArray =
-        AirPlayCrypto.chachaOpen(key, AirPlayCrypto.nonce64(counter), body, header)
+        if (body.size < TAG_SIZE) body
+        else AirPlayCrypto.chachaOpen(key, AirPlayCrypto.nonce64(counter), body, header)
 
     /**
      * Replaces each four-byte NAL length with an Annex B start code in place.
@@ -224,54 +329,48 @@ object ScreenCodec {
      * The payload is left untouched unless every length-prefixed NAL is valid, so malformed
      * input keeps its original bytes for the normal decoder error path.
      */
-    fun lengthPrefixedToAnnexB(payload: ByteArray): ByteArray {
-        if (payload.size < 4 || payload.startsWithStartCode()) return payload
+    fun lengthPrefixedToAnnexB(payload: ByteArray): ByteArray =
+        lengthPrefixedToAnnexB(payload, payload.size)
+
+    /**
+     * [lengthPrefixedToAnnexB] for a pooled buffer that can be longer than the frame it holds: only
+     * the first [length] bytes are inspected and converted.
+     */
+    fun lengthPrefixedToAnnexB(payload: ByteArray, length: Int): ByteArray {
+        if (length < 4 || payload.startsWithStartCode()) return payload
 
         var offset = 0
-        while (offset <= payload.size - 4) {
-            val length = readU32Be(payload, offset)
+        while (offset + 4 <= length) {
+            val nalLength = readU32Be(payload, offset)
             offset += 4
-            // Subtraction avoids Int overflow: `offset + length` wraps for lengths like 0x7FFFFFFF.
-            // A valid length also keeps offset + length (and 4 + length later) within payload.size.
-            if (length <= 0 || length > payload.size - offset) return payload
-            offset += length
+            // Bounded subtraction rather than offset + nalLength: a wire length of 0x7FFFFFFF
+            // wraps the sum negative, passes this check, and the read below then indexes at a
+            // negative offset. Malformed input must leave the payload untouched, as documented.
+            if (nalLength <= 0 || nalLength > length - offset) return payload
+            offset += nalLength
         }
-        if (offset != payload.size) return payload
+        if (offset != length) return payload
 
         offset = 0
-        while (offset <= payload.size - 4) {
-            val length = readU32Be(payload, offset)
+        while (offset + 4 <= length) {
+            val nalLength = readU32Be(payload, offset)
             payload[offset] = 0
             payload[offset + 1] = 0
             payload[offset + 2] = 0
             payload[offset + 3] = 1
-            // 4 + length <= payload.size - offset after validation, so this addition is safe.
-            offset += 4 + length
+            offset += 4 + nalLength
         }
         return payload
     }
 
     fun detectConfig(payload: ByteArray): Pair<VideoCodec, ByteArray> {
         for (index in 4..payload.size - 4) {
-            val fourcc = String(payload, index, 4, Charsets.US_ASCII)
-            when (fourcc) {
-                "hvcC" -> return VideoCodec.H265 to payload.copyOfRange(index + 4, payload.size)
-                "avcC" -> return VideoCodec.H264 to payload.copyOfRange(index + 4, payload.size)
+            if (String(payload, index, 4, Charsets.US_ASCII) == "avcC") {
+                return VideoCodec.H264 to payload.copyOfRange(index + 4, payload.size)
             }
         }
-        return if (looksLikeAvcC(payload)) VideoCodec.H264 to payload else VideoCodec.H265 to payload
+        return VideoCodec.H264 to payload
     }
-
-    private fun looksLikeAvcC(payload: ByteArray): Boolean {
-        if (payload.size < 9) return false
-        if ((payload[5].toInt() and 0x1f) < 1) return false
-        val spsLength = readU16Be(payload, 6)
-        if (8 + spsLength > payload.size) return false
-        return (payload[8].toInt() and 0x1f) == 7
-    }
-
-    private fun readU16Be(source: ByteArray, offset: Int): Int =
-        ((source[offset].toInt() and 0xff) shl 8) or (source[offset + 1].toInt() and 0xff)
 
     const val TAG_SIZE = 16
 }

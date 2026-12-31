@@ -10,59 +10,22 @@ package com.shilapi.xcertplay.airplay
 object BplistCodec {
     private val magic = "bplist00".toByteArray(Charsets.US_ASCII)
 
-    fun decode(bytes: ByteArray): Any? = decode(bytes, MAX_PAYLOAD_BYTES)
-
-    /** Only for a negotiated video resource on the authenticated control channel. */
-    internal fun decodeVideoResource(bytes: ByteArray): Any? {
-        require(bytes.size <= VideoInCar.MAX_RESOURCE_COMMAND_BYTES) { "bplist: video response too large" }
-        return decode(bytes, minOf(bytes.size.toLong() + 64 * 1024, VideoInCar.MAX_RESOURCE_COMMAND_BYTES.toLong()))
-    }
-
-    private fun decode(bytes: ByteArray, maxPayloadBytes: Long): Any? {
-        val allowance = bytes.size.toLong() * WORK_PER_BYTE + WORK_BASE
-        return decodeInput(Input(bytes), Limits(minOf(allowance, MAX_READS), minOf(allowance, maxPayloadBytes)))
-    }
-
-    /** Two nested plists share the original wire bytes and one metadata/work budget. */
-    internal fun decodeVideoResourceView(bytes: ByteArray): Any? {
-        require(bytes.size <= VideoInCar.MAX_RESOURCE_COMMAND_BYTES) { "bplist: video response too large" }
-        return decodeInput(Input(bytes), Limits(MAX_READS, 64 * 1024, true))
-    }
-
-    internal fun decodeVideoResourceView(data: DataSlice): Any? =
-        decodeInput(Input(data.source, data.offset, data.size), data.limits)
-
-    private fun decodeInput(bytes: Input, limits: Limits): Any? {
+    fun decode(bytes: ByteArray): Any? {
         require(bytes.size >= 40) { "bplist: too short" }
         require(bytes.copyOfRange(0, magic.size).contentEquals(magic)) { "bplist: bad magic" }
 
         val trailer = bytes.size - 32
         val offsetSize = bytes[trailer + 6].toInt() and 0xff
         val refSize = bytes[trailer + 7].toInt() and 0xff
-        require(offsetSize in 1..8 && refSize in 1..8) { "bplist: bad offset or reference size" }
-        val declaredObjects = readBigEndianLong(bytes, (trailer + 8).toLong(), 8)
-        val topObject = readBigEndianLong(bytes, (trailer + 16).toLong(), 8)
+        val numObjects = readBigEndianLong(bytes, (trailer + 8).toLong(), 8).toInt()
+        val topObject = readBigEndianLong(bytes, (trailer + 16).toLong(), 8).toInt()
         val offsetTable = readBigEndianLong(bytes, (trailer + 24).toLong(), 8)
-        // The peer chooses these numbers. Each object is at least one byte of the data, so no count above its length is real.
-        require(declaredObjects in 1..trailer.toLong() && topObject in 0 until declaredObjects) { "bplist: bad object count" }
-        require(declaredObjects <= MAX_READS) { "bplist: too many object offsets" }
-        require(offsetTable in magic.size.toLong()..trailer.toLong() &&
-            offsetTable + declaredObjects * offsetSize <= trailer) { "bplist: bad offset table" }
-        val numObjects = declaredObjects.toInt()
-        if (limits.dataViews) {
-            limits.offsetEntries -= declaredObjects
-            require(limits.offsetEntries >= 0) { "bplist: nested offset budget exceeded" }
-        }
 
         val offsets = LongArray(numObjects)
         for (index in offsets.indices) {
-            val offset = readBigEndianLong(bytes, offsetTable + index.toLong() * offsetSize, offsetSize)
-            require(offset in magic.size.toLong() until offsetTable) { "bplist: object offset out of range" }
-            offsets[index] = offset
+            offsets[index] = readBigEndianLong(bytes, offsetTable + index.toLong() * offsetSize, offsetSize)
         }
-        // Each object read in a plain tree uses at least one reference byte, so reads rarely exceed the size. The caps
-        // keep the memory of the result bounded however large the body is.
-        return readObject(bytes, offsets, refSize, topObject.toInt(), 0, limits)
+        return readObject(bytes, offsets, refSize, topObject)
     }
 
     fun encode(root: Any?): ByteArray {
@@ -146,10 +109,96 @@ object BplistCodec {
         return concatBytes(*parts.toTypedArray())
     }
 
-    private fun readObject(bytes: Input, offsets: LongArray, refSize: Int, index: Int, depth: Int, limits: Limits): Any? {
-        require(depth <= MAX_DEPTH) { "bplist: nested too deep" }
-        require(--limits.reads >= 0) { "bplist: expands to more objects than its size allows" }
-        require(index in offsets.indices) { "bplist: reference out of range" }
+    /**
+     * The `hidSendReport` command body, written from a fixed layout instead of through [encode].
+     *
+     * Why (docs/_digest/69 P0-4): a drag emits 60-120 touch states per second, and [encode] built a
+     * `Node` plus several temporary lists and arrays for every string and value — roughly 60 objects
+     * per report, by far the largest per-event allocation in the app. The shape is completely fixed:
+     * one 3-entry dictionary (uuid / type / hidReport) whose keys and whose `type` value are
+     * constants, so only the uid string and the report bytes vary.
+     *
+     * **The output is byte-identical to `encode(command)`** for that map; `BplistHidReportTest`
+     * asserts it across uid values and report lengths, and the earlier touch-equivalence test
+     * (docs/_digest/54) set the precedent for pinning this against the generic encoder.
+     */
+    fun encodeHidReport(uid: Int, report: ByteArray): ByteArray {
+        val uidString = uid.toString(16)
+        val uidBody = encodeString(uidString)
+        val reportBody = marker(0x4, report.size) + report
+
+        // Node order is the order encode() adds them: the root map, then **all keys**, then **all
+        // values** — encode() walks `entries.map { key }` and `entries.map { value }` as two separate
+        // passes, so the keys are not interleaved with their values.
+        // The two key strings repeat because add() does not deduplicate.
+        // Offsets are locals: this object is a singleton shared by the touch and control threads, so
+        // anything stored in a field here would race.
+        val offsetRoot = magic.size
+        val offsetTypeKey = offsetRoot + ROOT_MAP_BODY
+        val offsetUuidKey = offsetTypeKey + TYPE_KEY_BODY
+        val offsetHidReportKey = offsetUuidKey + UUID_KEY_BODY
+        val offsetTypeValue = offsetHidReportKey + HID_REPORT_KEY_BODY
+        val offsetUidValue = offsetTypeValue + TYPE_VALUE_BODY
+        val offsetReport = offsetUidValue + uidBody.size
+        val offsets = intArrayOf(
+            offsetRoot,
+            offsetTypeKey,
+            offsetUuidKey,
+            offsetHidReportKey,
+            offsetTypeValue,
+            offsetUidValue,
+            offsetReport,
+        )
+
+        val parts = ArrayList<ByteArray>(magic.size + offsets.size + 1)
+        parts.add(magic)
+        parts.add(ROOT_MAP_BODY_BYTES)
+        parts.add(TYPE_KEY_BODY_BYTES)
+        parts.add(UUID_KEY_BODY_BYTES)
+        parts.add(HID_REPORT_KEY_BODY_BYTES)
+        parts.add(TYPE_VALUE_BODY_BYTES)
+        parts.add(uidBody)
+        parts.add(reportBody)
+
+        val offsetTableOffset = offsetReport + reportBody.size
+        val total = offsetTableOffset + offsets.size + BPLIST_TRAILER_BYTES
+        val offsetSize = when {
+            total > 0xffff -> 4
+            total > 0xff -> 2
+            else -> 1
+        }
+        for (offset in offsets) parts.add(bigEndian(offset.toLong(), offsetSize))
+
+        val trailer = ByteArray(32)
+        trailer[6] = offsetSize.toByte()
+        // refSize: a 1-byte reference addresses all seven nodes.
+        trailer[7] = REF_SIZE.toByte()
+        writeBigEndian(trailer, 8, offsets.size.toLong(), 8)
+        writeBigEndian(trailer, 16, 0L, 8) // topObject: the root map is node 0
+        writeBigEndian(trailer, 24, offsetTableOffset.toLong(), 8)
+        parts.add(trailer)
+        return concatBytes(*parts.toTypedArray())
+    }
+
+    // Precomputed constant bodies. The sizes are pinned by BplistHidReportTest against the generic
+    // encoder, so a wrong marker byte cannot ship silently.
+    private const val ROOT_MAP_BODY = 7 // 0xD3 + three 1-byte refs
+    private const val UUID_KEY_BODY = 5 // 0x54 "uuid"
+    private const val TYPE_KEY_BODY = 5 // 0x54 "type"
+    private const val TYPE_VALUE_BODY = 14 // 0x5D "hidSendReport"
+    private const val HID_REPORT_KEY_BODY = 10 // 0x59 "hidReport"
+    private const val REF_SIZE = 1
+    private const val BPLIST_TRAILER_BYTES = 32
+
+    private val ROOT_MAP_BODY_BYTES = byteArrayOf(0xd3.toByte(), 1.toByte(), 2.toByte(), 3.toByte(), 4.toByte(), 5.toByte(), 6.toByte())
+    private val UUID_KEY_BODY_BYTES = byteArrayOf(0x54) + "uuid".toByteArray(Charsets.US_ASCII)
+    private val TYPE_KEY_BODY_BYTES = byteArrayOf(0x54) + "type".toByteArray(Charsets.US_ASCII)
+    private val TYPE_VALUE_BODY_BYTES =
+        byteArrayOf(0x5d) + "hidSendReport".toByteArray(Charsets.US_ASCII)
+    private val HID_REPORT_KEY_BODY_BYTES =
+        byteArrayOf(0x59) + "hidReport".toByteArray(Charsets.US_ASCII)
+
+    private fun readObject(bytes: ByteArray, offsets: LongArray, refSize: Int, index: Int): Any? {
         var position = offsets[index].toInt()
         val markerByte = bytes[position].toInt() and 0xff
         val type = markerByte ushr 4
@@ -157,19 +206,13 @@ object BplistCodec {
         position++
 
         fun readCount(): Int {
-            if (nibble != 0x0f) {
-                require(nibble <= bytes.size - position) { "bplist: count larger than the data" }
-                return nibble
-            }
+            if (nibble != 0x0f) return nibble
             val sizeMarker = bytes[position].toInt() and 0xff
             position++
             val intBytes = 1 shl (sizeMarker and 0x0f)
-            require(intBytes <= 8) { "bplist: count wider than 8 bytes" }
-            val count = readBigEndianLong(bytes, position.toLong(), intBytes)
+            val count = readBigEndianLong(bytes, position.toLong(), intBytes).toInt()
             position += intBytes
-            // A count is a length of what follows it, so it cannot exceed the data that is left.
-            require(count in 0..(bytes.size - position).toLong()) { "bplist: count larger than the data" }
-            return count.toInt()
+            return count
         }
 
         return when (type) {
@@ -180,7 +223,6 @@ object BplistCodec {
                 else -> throw IllegalArgumentException("bplist: unsupported primitive 0x0$nibble")
             }
             0x1 -> {
-                require(nibble <= 3) { "bplist: integer wider than 8 bytes" }
                 val size = 1 shl nibble
                 readBigEndianLong(bytes, position.toLong(), size)
             }
@@ -198,51 +240,36 @@ object BplistCodec {
             )
             0x4 -> {
                 val count = readCount()
-                if (limits.dataViews) DataSlice(bytes.source, bytes.offset + position, count, limits)
-                else {
-                    charge(limits, count.toLong())
-                    bytes.copyOfRange(position, position + count)
-                }
+                bytes.copyOfRange(position, position + count)
             }
             // UID (keyed archives): its integer value.
-            0x8 -> {
-                require(nibble <= 7) { "bplist: uid wider than 8 bytes" }
-                readBigEndianLong(bytes, position.toLong(), nibble + 1)
-            }
+            0x8 -> readBigEndianLong(bytes, position.toLong(), nibble + 1)
             0x5 -> {
                 val count = readCount()
-                charge(limits, count.toLong())
-                bytes.string(position, count, Charsets.US_ASCII)
+                String(bytes, position, count, Charsets.US_ASCII)
             }
             0x6 -> {
                 val count = readCount()
-                require(count.toLong() * 2 <= bytes.size - position) { "bplist: string longer than the data" }
-                charge(limits, count.toLong() * 2)
-                bytes.string(position, count * 2, Charsets.UTF_16BE)
+                String(bytes, position, count * 2, Charsets.UTF_16BE)
             }
             0xa, 0xc -> {
                 val count = readCount()
-                require(count.toLong() * refSize <= bytes.size - position) { "bplist: array larger than the data" }
-                // Not `count`: a plist that refers to itself would allocate that much at every level before the depth limit.
-                val array = ArrayList<Any?>(minOf(count, INITIAL_CAPACITY))
+                val array = ArrayList<Any?>(count)
                 for (i in 0 until count) {
-                    val reference = readReference(bytes, position + i.toLong() * refSize, refSize)
-                    array.add(readObject(bytes, offsets, refSize, reference, depth + 1, limits))
+                    val reference = readBigEndianLong(bytes, position + i.toLong() * refSize, refSize).toInt()
+                    array.add(readObject(bytes, offsets, refSize, reference))
                 }
                 array
             }
             0xd -> {
                 val count = readCount()
-                require(count.toLong() * 2 <= limits.reads) { "bplist: too many dictionary entries" }
-                require(count.toLong() * 2 * refSize <= bytes.size - position) { "bplist: dictionary larger than the data" }
-                // Not `count`: a plist that refers to itself would allocate that much at every level before the depth limit.
-                val dict = LinkedHashMap<String, Any?>(minOf(count, INITIAL_CAPACITY))
+                val dict = LinkedHashMap<String, Any?>(count)
                 for (i in 0 until count) {
-                    val keyReference = readReference(bytes, position + i.toLong() * refSize, refSize)
-                    val valueReference = readReference(bytes, position + (count + i).toLong() * refSize, refSize)
-                    val key = readObject(bytes, offsets, refSize, keyReference, depth + 1, limits)
-                    require(key is String) { "bplist: dictionary key is not a string" }
-                    dict[key] = readObject(bytes, offsets, refSize, valueReference, depth + 1, limits)
+                    val keyReference = readBigEndianLong(bytes, position + i.toLong() * refSize, refSize).toInt()
+                    val valueReference =
+                        readBigEndianLong(bytes, position + (count + i).toLong() * refSize, refSize).toInt()
+                    dict[readObject(bytes, offsets, refSize, keyReference).toString()] =
+                        readObject(bytes, offsets, refSize, valueReference)
                 }
                 dict
             }
@@ -328,22 +355,7 @@ object BplistCodec {
         }
     }
 
-    private fun readReference(bytes: Input, offset: Long, size: Int): Int {
-        val reference = readBigEndianLong(bytes, offset, size)
-        require(reference in 0..Int.MAX_VALUE.toLong()) { "bplist: reference out of range" }
-        return reference.toInt()
-    }
-
-    /** Payload that is copied on every read of an object costs as much of the budget as it is long. */
-    private fun charge(limits: Limits, size: Long) {
-        // A short string costs one read like any object. Equal keys are stored once, so dictionaries read them often.
-        if (!limits.dataViews && size <= SMALL_PAYLOAD_BYTES) return
-        limits.payload -= size
-        require(limits.payload >= 0) { "bplist: shared data is read more often than its size allows" }
-    }
-
-    private fun readBigEndianLong(bytes: Input, offset: Long, size: Int): Long {
-        require(offset >= 0 && offset + size <= bytes.size) { "bplist: value runs past the data" }
+    private fun readBigEndianLong(bytes: ByteArray, offset: Long, size: Int): Long {
         var value = 0L
         var base = offset.toInt()
         for (index in 0 until size) {
@@ -352,48 +364,9 @@ object BplistCodec {
         return value
     }
 
-    internal class Limits(var reads: Long, var payload: Long, val dataViews: Boolean = false,
-        var offsetEntries: Long = MAX_READS)
-
-    internal class DataSlice internal constructor(val source: ByteArray, val offset: Int, val size: Int,
-        internal val limits: Limits) {
-        init { require(offset >= 0 && size >= 0 && offset <= source.size - size) }
-        fun copySmallBytes(): ByteArray {
-            require(size <= 256 * 1024) { "bplist: large data must be spooled without copying" }
-            return source.copyOfRange(offset, offset + size)
-        }
-    }
-
-    private class Input(val source: ByteArray, val offset: Int = 0, val size: Int = source.size - offset) {
-        init { require(offset >= 0 && size >= 0 && offset <= source.size - size) }
-        operator fun get(index: Int): Byte {
-            require(index in 0 until size) { "bplist: index outside input" }
-            return source[offset + index]
-        }
-        fun copyOfRange(from: Int, to: Int): ByteArray {
-            require(from >= 0 && to >= from && to <= size)
-            return source.copyOfRange(offset + from, offset + to)
-        }
-        fun string(start: Int, length: Int, charset: java.nio.charset.Charset): String {
-            require(start >= 0 && length >= 0 && start <= size - length)
-            return String(source, offset + start, length, charset)
-        }
-    }
-
     private sealed class Node
     private class Leaf(val body: ByteArray) : Node()
     private class Container(val head: ByteArray, val refs: IntArray) : Node()
 
     private const val APPLE_EPOCH_SECONDS = 978_307_200.0
-
-    // Real CarPlay messages nest a few levels. A plist that refers to itself would otherwise recurse until the stack ends.
-    private const val MAX_DEPTH = 32
-    private const val WORK_PER_BYTE = 4L
-    private const val WORK_BASE = 1024L
-    // Real messages hold a few hundred objects; each read costs about 30 bytes of the result.
-    private const val MAX_READS = 100_000L
-    // The largest real payload is a 512 KB picture that is read once.
-    private const val MAX_PAYLOAD_BYTES = 4L * 1024 * 1024
-    private const val SMALL_PAYLOAD_BYTES = 64L
-    private const val INITIAL_CAPACITY = 64
 }

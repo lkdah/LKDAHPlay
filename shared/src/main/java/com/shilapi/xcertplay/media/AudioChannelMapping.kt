@@ -14,12 +14,6 @@ internal enum class AudioChannel {
     NAVIGATION,
 }
 
-/**
- * The channel as a report line names it. "PHONE " marks the iPhone's own log lines, which the report drops, and
- * a line naming a call's channel went with them (#647, #1451).
- */
-internal fun AudioChannel?.reportName(): String = if (this == AudioChannel.PHONE) "CALL" else toString()
-
 internal enum class AudioContentType {
     MUSIC,
     SPEECH,
@@ -41,43 +35,53 @@ internal data class AudioChannelSelection(
  */
 internal object AudioChannelMapper {
     const val STREAM_TYPE_MAIN_HIGH_AUDIO = 102
-    const val DEFAULT_NAVIGATION_STREAM_TYPE = 14
+    // CS11: the vendor ROM exposes STREAM_NAVI_TTS as stream 12 and gives it its own volume UI, so
+    // guidance belongs there instead of AOSP stream 14 (which this ROM maps to nothing usable and
+    // made the car show media volume while a prompt played).
+    const val DEFAULT_NAVIGATION_STREAM_TYPE = 12
 
+    /**
+     * CS11: the ROM's 30-stream table gives stream 0 its own call volume and arbitration that wins over
+     * music and navigation, and HYLink hard-codes it on this same ROM family. Without an explicit stream
+     * the telephony selection fell back to [AudioManager.STREAM_MUSIC], so a CarPlay call played on the
+     * media bus and the wheel's volume key showed the media slider (docs/_digest/68 §5.4).
+     */
+    const val DEFAULT_PHONE_STREAM_TYPE = AudioManager.STREAM_VOICE_CALL
+
+    /**
+     * [assistantStreamType] follows guidance: Siri's downlink is a prompt-like stream that mixes over
+     * music, and leaving it unset had put it on the media stream as well (docs/_digest/68 §5.3).
+     */
     fun map(
         audioType: String,
         payloadType: Int,
         mode: AudioChannelMappingMode,
         navigationStreamType: Int = DEFAULT_NAVIGATION_STREAM_TYPE,
+        assistantStreamType: Int = DEFAULT_NAVIGATION_STREAM_TYPE,
+        phoneStreamType: Int = DEFAULT_PHONE_STREAM_TYPE,
     ): AudioChannelSelection {
         val normalized = audioType.lowercase()
         return when (mode) {
-            AudioChannelMappingMode.MOBILE_COMPATIBLE -> mapMobileCompatible(normalized, payloadType, navigationStreamType)
-            AudioChannelMappingMode.AUTOMOTIVE_BUS -> mapAutomotiveBus(normalized, payloadType, navigationStreamType)
+            AudioChannelMappingMode.MOBILE_COMPATIBLE ->
+                mapMobileCompatible(normalized, payloadType, navigationStreamType, assistantStreamType, phoneStreamType)
+            AudioChannelMappingMode.AUTOMOTIVE_BUS ->
+                mapAutomotiveBus(normalized, payloadType, navigationStreamType, assistantStreamType, phoneStreamType)
         }
     }
 
     fun usesNavigationStream(audioType: String, payloadType: Int, advanced: Boolean): Boolean =
         !advanced && map(audioType, payloadType, AudioChannelMappingMode.MOBILE_COMPATIBLE).channel == AudioChannel.NAVIGATION
 
-    /**
-     * When the car Bluetooth radio is off there is no SCO, so a CarPlay telephony stream has to
-     * play on the media speaker instead of the phone usage.
-     */
-    fun playCallOnSpeaker(selection: AudioChannelSelection): AudioChannelSelection =
-        if (selection.channel == AudioChannel.PHONE) {
-            AudioChannelSelection(AudioChannel.MEDIA, AudioContentType.SPEECH, selection.streamType)
-        } else {
-            selection
-        }
-
     private fun mapMobileCompatible(
         audioType: String,
         payloadType: Int,
         navigationStreamType: Int,
+        assistantStreamType: Int,
+        phoneStreamType: Int,
     ): AudioChannelSelection = when (audioType) {
-        "telephony" -> AudioChannelSelection(AudioChannel.PHONE, AudioContentType.SPEECH)
+        "telephony" -> AudioChannelSelection(AudioChannel.PHONE, AudioContentType.SPEECH, phoneStreamType)
         "speechrecognition" ->
-            AudioChannelSelection(AudioChannel.ASSISTANT, AudioContentType.SPEECH)
+            AudioChannelSelection(AudioChannel.ASSISTANT, AudioContentType.SPEECH, assistantStreamType)
         "media" -> AudioChannelSelection(AudioChannel.MEDIA, AudioContentType.MUSIC)
         "default", "alert", "compatibility" ->
             AudioChannelSelection(AudioChannel.NAVIGATION, AudioContentType.SPEECH, navigationStreamType)
@@ -88,10 +92,12 @@ internal object AudioChannelMapper {
         audioType: String,
         payloadType: Int,
         navigationStreamType: Int,
+        assistantStreamType: Int,
+        phoneStreamType: Int,
     ): AudioChannelSelection = when (audioType) {
-        "telephony" -> AudioChannelSelection(AudioChannel.PHONE, AudioContentType.SPEECH)
+        "telephony" -> AudioChannelSelection(AudioChannel.PHONE, AudioContentType.SPEECH, phoneStreamType)
         "speechrecognition" ->
-            AudioChannelSelection(AudioChannel.ASSISTANT, AudioContentType.SPEECH)
+            AudioChannelSelection(AudioChannel.ASSISTANT, AudioContentType.SPEECH, assistantStreamType)
         "media", "compatibility" ->
             AudioChannelSelection(AudioChannel.MEDIA, AudioContentType.MUSIC)
         "default", "alert" -> AudioChannelSelection(AudioChannel.NAVIGATION, AudioContentType.SPEECH, navigationStreamType)

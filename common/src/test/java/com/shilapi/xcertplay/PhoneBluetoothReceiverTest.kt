@@ -5,7 +5,6 @@ import android.bluetooth.BluetoothDevice
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.Intent
-import android.os.SystemClock
 import org.junit.Assert.*
 import org.junit.Before
 import org.junit.Test
@@ -14,13 +13,18 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 
+/**
+ * Upstream `fe1a59d` — the opt-in "open DiPlay when the selected iPhone reconnects over Bluetooth"
+ * path. Ported with the test that shipped with it (docs/_digest/31 §6).
+ */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [29])
 class PhoneBluetoothReceiverTest {
     private val app get() = RuntimeEnvironment.getApplication()
     private val selected = "12:34:56:78:9A:BC"
 
-    @Before fun reset() {
+    @Before
+    fun reset() {
         DiPlayPreferences.saveConnectOnPhoneBluetooth(app, false)
         app.getSharedPreferences("diplay_phone_wake", Context.MODE_PRIVATE).edit().clear().commit()
         app.getSharedPreferences("diplay_phone_wake_diagnostics", Context.MODE_PRIVATE).edit().clear().commit()
@@ -36,10 +40,13 @@ class PhoneBluetoothReceiverTest {
             .putExtra(BluetoothDevice.EXTRA_DEVICE, device)
     }
 
-    @Test fun onlySelectedPhoneWithOptInLaunchesOnce() {
+    @Test
+    fun onlySelectedPhoneWithOptInLaunchesOnce() {
         val launches = mutableListOf<Intent>()
         val context = object : ContextWrapper(app) {
-            override fun startActivity(intent: Intent) { launches += intent }
+            override fun startActivity(intent: Intent) {
+                launches += intent
+            }
         }
         val receiver = PhoneBluetoothReceiver()
         receiver.onReceive(context, event(selected))
@@ -51,38 +58,7 @@ class PhoneBluetoothReceiverTest {
         receiver.onReceive(context, event(selected))
         assertEquals(1, launches.size)
         assertEquals(DiPlayActivity::class.java.name, launches.single().component?.className)
-        assertEquals(PhoneBluetoothReceiver.launchToken, launches.single().getStringExtra(PhoneBluetoothReceiver.EXTRA_AUTO_CONNECT))
-        assertTrue(PhoneWakeDiagnostics.report(app).contains("result=startActivity-returned"))
-    }
-
-    @Test fun savedElapsedTimeFromAnotherBootDoesNotSuppressTheFirstConnection() {
-        DiPlayPreferences.saveConnectOnPhoneBluetooth(app, true)
-        // This is indistinguishable from a recent launch if the receiver only compares clocks.
-        app.getSharedPreferences("diplay_phone_wake", Context.MODE_PRIVATE).edit()
-            .putLong("last_launch_elapsed", SystemClock.elapsedRealtime())
-            .putString("launch_process", "previous-process")
-            .commit()
-        val launches = mutableListOf<Intent>()
-        val context = object : ContextWrapper(app) {
-            override fun startActivity(intent: Intent) { launches += intent }
-        }
-        PhoneBluetoothReceiver().onReceive(context, event(selected))
-        PhoneBluetoothReceiver().onReceive(context, event(selected))
-        assertEquals(1, launches.size)
-    }
-
-    @Test fun failedLaunchAllowsTheNextMatchingEventToRetryImmediately() {
-        DiPlayPreferences.saveConnectOnPhoneBluetooth(app, true)
-        var attempts = 0
-        val context = object : ContextWrapper(app) {
-            override fun startActivity(intent: Intent) {
-                if (++attempts == 1) throw SecurityException("Background launch rejected")
-            }
-        }
-        PhoneBluetoothReceiver().onReceive(context, event(selected))
-        assertTrue(PhoneWakeDiagnostics.report(app).contains("result=failed"))
-        PhoneBluetoothReceiver().onReceive(context, event(selected))
-        assertEquals(2, attempts)
+        assertTrue(launches.single().getBooleanExtra(PhoneBluetoothReceiver.EXTRA_AUTO_CONNECT, false))
         assertTrue(PhoneWakeDiagnostics.report(app).contains("result=startActivity-returned"))
     }
 }

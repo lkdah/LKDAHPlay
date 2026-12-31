@@ -1,7 +1,6 @@
 package com.shilapi.xcertplay.settings
 
 import android.content.Context
-import android.os.Build
 import com.shilapi.xcertplay.host.R
 import com.shilapi.xcertplay.orchestration.MfiTarget
 import com.shilapi.xcertplay.orchestration.WirelessHotspotMode
@@ -18,7 +17,7 @@ object ConnectionSettingsSection {
         label = context.getString(R.string.mfi_certificate_signing_target),
         options = listOf(
             MfiTarget.LOCAL to context.getString(R.string.local_offline),
-            MfiTarget.USB_CH341 to context.getString(R.string.usb_ch341),
+            MfiTarget.REMOTE to context.getString(R.string.remote),
         ),
         selected = selected,
         theme = theme,
@@ -37,7 +36,6 @@ object ConnectionSettingsSection {
         checked = checked,
         theme = theme,
         contentDescription = context.getString(R.string.wireless_carplay_transport),
-        labelSizeSp = if (theme.isOverlay) 20f else 18f,
         onChanged = onChanged,
     )
 
@@ -47,13 +45,9 @@ object ConnectionSettingsSection {
         theme: SettingsTheme = SettingsTheme.OVERLAY,
         onSelected: (WirelessHotspotMode) -> Unit,
     ): SettingsWidgets.ChoiceRowResult<WirelessHotspotMode> {
-        // The car hotspot keeps the radio on one channel; Wi-Fi Direct shares it with the car's network search.
         val modes = buildList {
-            add(WirelessHotspotMode.MANUAL to context.getString(R.string.settings_built_in_car_hotspot_recommended))
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                add(WirelessHotspotMode.WIFI_P2P to context.getString(R.string.wi_fi_p2p_5_ghz))
-            }
-            add(WirelessHotspotMode.EXISTING_WIFI to context.getString(R.string.existing_wifi_title))
+            add(WirelessHotspotMode.MANUAL to context.getString(R.string.built_in_car_hotspot))
+            add(WirelessHotspotMode.WIFI_P2P to context.getString(R.string.wifi_direct))
         }
         return SettingsWidgets.createChoiceRow(
             context = context,

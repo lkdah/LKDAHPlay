@@ -7,9 +7,9 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.os.Handler
-import android.os.HandlerThread
 import android.os.SystemClock
 import android.text.format.DateFormat
+import android.util.Log
 import android.view.View
 import android.widget.RemoteViews
 import com.shilapi.xcertplay.glance.CarPlayGlance
@@ -18,7 +18,7 @@ import java.util.Date
 
 /**
  * A home-screen widget with CarPlay's next turn (arrow, distance, road), arrival and the
- * song. A standard Android widget, so it works in any launcher that hosts widgets; BYD's own home
+ * song. A standard Android widget, so it works in any launcher that hosts widgets; the car's own home
  * accepts only its listed widgets. A widget cannot show video, so there is no live map here.
  */
 class NavigationWidget : AppWidgetProvider() {
@@ -31,8 +31,19 @@ class NavigationWidget : AppWidgetProvider() {
 /** Follows [CarPlayGlance] and redraws every placed widget, at most once a second. */
 internal object NavigationWidgetUpdater {
     private const val MIN_INTERVAL_MILLIS = 1_000L
+    private const val TAG = "DiPlay-Widget"
 
-    private val worker = Handler(HandlerThread("diplay-widget").apply { start() }.looper)
+    /**
+     * 懒创建：不能写成 object 的静态初始化。
+     *
+     * 这台车机启动几秒后会丢掉 main 线程的 `ThreadGroup`，之后任何 `new Thread(...)` 都在
+     * `Thread.create` 里 NPE（见 [WorkerThreads]）。这个 object 会被 `ManeuverArrowRenderer`
+     * 的 `arrow()` 顺带加载（设置页画 maneuver 图标），静态初始化里建 `HandlerThread` 会让
+     * 打开设置页直接崩溃（2026-11-11 18:13:24 实机：handleLaunchActivity → <clinit> → NPE）。
+     * 现在改为第一次 attach 时用 [WorkerThreads] 的线程组起 looper；起不来就安静降级，
+     * 小组件不更新，绝不把进程带走。
+     */
+    private var worker: Handler? = null
     @Volatile private var context: Context? = null
     private var lastRender = 0L // worker thread
     private var pending = false // worker thread
@@ -50,23 +61,51 @@ internal object NavigationWidgetUpdater {
         if (glance.connected && glance.maneuverType != null) schedule()
     }
 
+    private fun ensureWorker(): Handler? {
+        worker?.let { return it }
+        synchronized(this) {
+            worker?.let { return it }
+            val looperQueue = java.util.concurrent.ArrayBlockingQueue<android.os.Looper>(1)
+            val thread = runCatching {
+                com.shilapi.xcertplay.compat.WorkerThreads.create(
+                    Runnable {
+                        android.os.Looper.prepare()
+                        runCatching { looperQueue.put(android.os.Looper.myLooper()) }
+                        android.os.Looper.loop()
+                    },
+                    "diplay-widget",
+                ).apply { isDaemon = true; start() }
+            }.onFailure { Log.w(TAG, "widget thread could not start", it) }.getOrNull() ?: return null
+            val looper = runCatching {
+                looperQueue.poll(2, java.util.concurrent.TimeUnit.SECONDS)
+            }.getOrNull() ?: return null
+            return Handler(looper).also { worker = it }
+        }
+    }
+
     fun attach(appContext: Context) {
         if (context != null) return
         context = appContext.applicationContext
-        CarPlayGlance.listener = { worker.post(::schedule) }
-        worker.post(::schedule)
+        val handler = ensureWorker()
+        if (handler == null) {
+            Log.w(TAG, "widget worker unavailable; widget updates disabled")
+            return
+        }
+        CarPlayGlance.listener = { handler.post(::schedule) }
+        handler.post(::schedule)
     }
 
     private fun schedule() {
+        val handler = worker ?: return
         if (pending) return
         pending = true
         val wait = (lastRender + MIN_INTERVAL_MILLIS - SystemClock.elapsedRealtime()).coerceAtLeast(0)
-        worker.postDelayed(render, wait)
+        handler.postDelayed(render, wait)
     }
 
     fun views(context: Context, glance: CarPlayGlance.Snapshot): RemoteViews {
         val views = RemoteViews(context.packageName, R.layout.widget_navigation)
-        val target = if (glance.connected) CarPlayScreen.target(context) else DiPlayActivity::class.java
+        val target = if (glance.connected) CarPlayHostActivity::class.java else DiPlayActivity::class.java
         views.setOnClickPendingIntent(
             R.id.widget_root,
             PendingIntent.getActivity(
@@ -78,7 +117,7 @@ internal object NavigationWidgetUpdater {
         when {
             !glance.connected -> {
                 views.setImageViewResource(R.id.widget_arrow, R.drawable.ic_dp_navigation)
-                views.setTextViewText(R.id.widget_distance, "DiPlay")
+                views.setTextViewText(R.id.widget_distance, "LKDAHPlay")
                 views.setTextViewText(R.id.widget_road, context.getString(R.string.widget_not_connected))
                 views.setViewVisibility(R.id.widget_eta, View.GONE)
             }
@@ -107,7 +146,7 @@ internal object NavigationWidgetUpdater {
         return views
     }
 
-    /** Apple's RouteGuidanceManeuverType, grouped as DiPlay's BYD outputs group it. */
+    /** Apple's RouteGuidanceManeuverType, grouped the way DiPlay's maneuver icons are. */
     fun arrow(type: Int, drivingSide: Int): Int = when (type) {
         1, 20 -> R.drawable.ic_maneuver_left
         2, 21 -> R.drawable.ic_maneuver_right
@@ -121,11 +160,9 @@ internal object NavigationWidgetUpdater {
         else -> R.drawable.ic_maneuver_straight
     }
 
-    // Each form ends where its rounding would reach the next unit: 995 m is "1.0 km", not "1000 m",
-    // and 9,950 m is "10 km", not "10.0 km".
-    internal fun distance(context: Context, meters: Long): String = when {
-        meters < 995 -> context.getString(R.string.widget_distance_meters, ((meters + 5) / 10 * 10).toInt())
-        meters < 9_950 -> context.getString(R.string.widget_distance_km_decimal, meters / 1000.0)
+    private fun distance(context: Context, meters: Long): String = when {
+        meters < 1_000 -> context.getString(R.string.widget_distance_meters, ((meters + 5) / 10 * 10).toInt())
+        meters < 10_000 -> context.getString(R.string.widget_distance_km_decimal, meters / 1000.0)
         else -> context.getString(R.string.widget_distance_km, ((meters + 500) / 1000).toInt())
     }
 
@@ -135,3 +172,5 @@ internal object NavigationWidgetUpdater {
         else context.getString(R.string.widget_hours_minutes, minutes / 60, minutes % 60)
     }
 }
+
+

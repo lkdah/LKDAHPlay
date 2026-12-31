@@ -1,6 +1,5 @@
 package com.shilapi.xcertplay.airplay
 
-import android.os.Build
 import org.bouncycastle.crypto.Digest
 import org.bouncycastle.crypto.digests.SHA512Digest
 import org.bouncycastle.crypto.generators.HKDFBytesGenerator
@@ -13,47 +12,85 @@ import org.bouncycastle.crypto.params.KeyParameter
 import org.bouncycastle.crypto.params.X25519PrivateKeyParameters
 import org.bouncycastle.crypto.params.X25519PublicKeyParameters
 import org.bouncycastle.crypto.signers.Ed25519Signer
-import java.nio.ByteBuffer
-import java.security.GeneralSecurityException
 import java.security.SecureRandom
-import javax.crypto.AEADBadTagException
-import javax.crypto.Cipher
-import javax.crypto.spec.IvParameterSpec
-import javax.crypto.spec.SecretKeySpec
 
-/** Cryptographic primitives for the CarPlay pairing and control channel. */
+/** BouncyCastle-backed primitives for the CarPlay pairing and control channel. */
 object AirPlayCrypto {
     private const val MAC_BITS = 128
     private const val NONCE_SIZE = 12
     private const val LABEL_SIZE = 8
-    private const val MAX_RETAINED_BUFFER = 1024 * 1024
     private val random = SecureRandom()
-    // Android's Conscrypt name first, then a desktop JDK's (unit tests).
-    private val PLATFORM_CHACHA_NAMES = listOf("ChaCha20/Poly1305/NoPadding", "ChaCha20-Poly1305")
 
-    /**
-     * The platform's ChaCha20-Poly1305 (Conscrypt on Android), used before BouncyCastle's Java one;
-     * every video frame goes through it. Conscrypt gained its native direct-buffer AEAD path in
-     * Android 12. Older supported releases use the array API to avoid extra staging copies. Buffers
-     * for unusually large frames are temporary, so a frame cannot permanently retain large native
-     * allocations on a long-lived receive thread.
-     */
-    private class PlatformChacha(val cipher: Cipher) {
-        var input: ByteBuffer = ByteBuffer.allocateDirect(0)
-        var output: ByteBuffer = ByteBuffer.allocateDirect(0)
-        var implementation: String = cipher.provider.name
+    // CS11: every video frame and audio packet is ChaCha20-Poly1305 decrypted on this device.
+    // BouncyCastle's pure-Java implementation is a leading CPU cost on the i.MX6 (load peaks
+    // while scrolling and starves the kernel network path, which drops audio datagrams).
+    // Prefer the Conscrypt (BoringSSL) native AEAD that already ships in this APK; fall back
+    // to BouncyCastle only if the provider cannot be created.
+    private val nativeProvider: java.security.Provider? by lazy {
+        try {
+            org.conscrypt.Conscrypt.newProvider().also {
+                android.util.Log.i("xcertplay", "AirPlayCrypto: native ChaCha20-Poly1305 active")
+            }
+        } catch (error: Throwable) {
+            android.util.Log.w("xcertplay", "AirPlayCrypto: native AEAD unavailable, BouncyCastle fallback", error)
+            null
+        }
+    }
+    private val nativeSealCiphers = ThreadLocal<javax.crypto.Cipher>()
+    private val nativeOpenCiphers = ThreadLocal<javax.crypto.Cipher>()
+
+    private fun nativeAead(
+        mode: Int,
+        cache: ThreadLocal<javax.crypto.Cipher>,
+        key: ByteArray,
+        nonce: ByteArray,
+        aad: ByteArray,
+        input: ByteArray,
+    ): ByteArray {
+        val provider = nativeProvider ?: throw IllegalStateException("native AEAD unavailable")
+        var cipher = cache.get()
+        if (cipher == null) {
+            cipher = javax.crypto.Cipher.getInstance("ChaCha20-Poly1305", provider)
+            cache.set(cipher)
+        }
+        cipher.init(
+            mode,
+            javax.crypto.spec.SecretKeySpec(key, "ChaCha20"),
+            javax.crypto.spec.IvParameterSpec(nonce),
+        )
+        cipher.updateAAD(aad)
+        return cipher.doFinal(input)
     }
 
-    // ThreadLocal.withInitial needs API 26.
-    private val platformState = object : ThreadLocal<PlatformChacha?>() {
-        override fun initialValue(): PlatformChacha? =
-            PLATFORM_CHACHA_NAMES.firstNotNullOfOrNull { runCatching { Cipher.getInstance(it) }.getOrNull() }
-                ?.let(::PlatformChacha)
+    /** [nativeAead] writing into the caller's [output] instead of allocating a fresh array. */
+    private fun nativeAeadInto(
+        mode: Int,
+        cache: ThreadLocal<javax.crypto.Cipher>,
+        key: ByteArray,
+        nonce: ByteArray,
+        aad: ByteArray,
+        aadOffset: Int,
+        aadLength: Int,
+        input: ByteArray,
+        inputOffset: Int,
+        inputLength: Int,
+        output: ByteArray,
+        outputOffset: Int,
+    ): Int {
+        val provider = nativeProvider ?: throw IllegalStateException("native AEAD unavailable")
+        var cipher = cache.get()
+        if (cipher == null) {
+            cipher = javax.crypto.Cipher.getInstance("ChaCha20-Poly1305", provider)
+            cache.set(cipher)
+        }
+        cipher.init(
+            mode,
+            javax.crypto.spec.SecretKeySpec(key, "ChaCha20"),
+            javax.crypto.spec.IvParameterSpec(nonce),
+        )
+        cipher.updateAAD(aad, aadOffset, aadLength)
+        return cipher.doFinal(input, inputOffset, inputLength, output, outputOffset)
     }
-
-    /** Implementation used by this thread's last successful operation, for diagnostics. */
-    val chachaImplementation: String
-        get() = platformState.get()?.implementation ?: "BouncyCastle"
 
     data class X25519KeyPair(val privateKey: ByteArray, val publicKey: ByteArray)
     data class Ed25519KeyPair(val privateKey: ByteArray, val publicKey: ByteArray)
@@ -112,69 +149,16 @@ object AirPlayCrypto {
         nonce: ByteArray,
         plaintext: ByteArray,
         aad: ByteArray = ByteArray(0),
-    ): ByteArray = platformChacha(Cipher.ENCRYPT_MODE, key, nonce, plaintext, aad)
-        ?: chachaSealBouncyCastle(key, nonce, plaintext, aad).also {
-            platformState.get()?.implementation = "BouncyCastle"
-        }
-
-    fun chachaOpen(
-        key: ByteArray,
-        nonce: ByteArray,
-        ciphertextAndTag: ByteArray,
-        aad: ByteArray = ByteArray(0),
-    ): ByteArray = platformChacha(Cipher.DECRYPT_MODE, key, nonce, ciphertextAndTag, aad)
-        ?: chachaOpenBouncyCastle(key, nonce, ciphertextAndTag, aad).also {
-            platformState.get()?.implementation = "BouncyCastle"
-        }
-
-    /**
-     * Null when the platform has no ChaCha20-Poly1305 or refuses this use of it (a desktop JDK rejects
-     * reusing a key and nonce for encryption, which tests do); a failed tag still throws.
-     */
-    internal fun platformChacha(
-        mode: Int,
-        key: ByteArray,
-        nonce: ByteArray,
-        input: ByteArray,
-        aad: ByteArray,
-        useDirectBuffers: Boolean = Build.VERSION.SDK_INT >= 31,
-    ): ByteArray? {
-        val state = platformState.get() ?: return null
-        return try {
-            val cipher = state.cipher
-            cipher.init(mode, SecretKeySpec(key, "ChaCha20"), IvParameterSpec(nonce))
-            if (aad.isNotEmpty()) cipher.updateAAD(aad)
-            if (!useDirectBuffers) return cipher.doFinal(input).also { state.implementation = cipher.provider.name }
-            val source = sized(state.input, input.size).also {
-                if (it.capacity() <= MAX_RETAINED_BUFFER) state.input = it
-            }
-            source.put(input).flip()
-            val target = sized(state.output, cipher.getOutputSize(input.size).coerceAtLeast(0)).also {
-                if (it.capacity() <= MAX_RETAINED_BUFFER) state.output = it
-            }
-            val written = cipher.doFinal(source, target)
-            target.flip()
-            ByteArray(written).also { target.get(it); state.implementation = cipher.provider.name }
-        } catch (failure: AEADBadTagException) {
-            throw failure
-        } catch (_: GeneralSecurityException) {
-            null
-        }
-    }
-
-    /** [buffer], or a larger direct one, cleared and limited to [size]. */
-    private fun sized(buffer: ByteBuffer, size: Int): ByteBuffer =
-        (if (buffer.capacity() >= size) buffer else ByteBuffer.allocateDirect(
-            if (size > MAX_RETAINED_BUFFER) size else maxOf(size, buffer.capacity() * 2).coerceAtMost(MAX_RETAINED_BUFFER),
-        ))
-            .apply { clear(); limit(size) }
-
-    internal fun chachaSealBouncyCastle(
-        key: ByteArray,
-        nonce: ByteArray,
-        plaintext: ByteArray,
-        aad: ByteArray = ByteArray(0),
     ): ByteArray {
+        if (nativeProvider != null) {
+            try {
+                return nativeAead(
+                    javax.crypto.Cipher.ENCRYPT_MODE, nativeSealCiphers, key, nonce, aad, plaintext,
+                )
+            } catch (error: java.security.GeneralSecurityException) {
+                android.util.Log.w("xcertplay", "AirPlayCrypto: native seal failed, using BouncyCastle", error)
+            }
+        }
         val cipher = ChaCha20Poly1305()
         cipher.init(true, AEADParameters(KeyParameter(key), MAC_BITS, nonce, aad))
         val output = ByteArray(cipher.getOutputSize(plaintext.size))
@@ -183,12 +167,25 @@ object AirPlayCrypto {
         return output
     }
 
-    internal fun chachaOpenBouncyCastle(
+    fun chachaOpen(
         key: ByteArray,
         nonce: ByteArray,
         ciphertextAndTag: ByteArray,
         aad: ByteArray = ByteArray(0),
     ): ByteArray {
+        if (nativeProvider != null) {
+            // Auth failures (AEADBadTagException) must propagate to the caller unchanged; only
+            // setup-level problems fall through to BouncyCastle.
+            try {
+                return nativeAead(
+                    javax.crypto.Cipher.DECRYPT_MODE, nativeOpenCiphers, key, nonce, aad, ciphertextAndTag,
+                )
+            } catch (error: javax.crypto.AEADBadTagException) {
+                throw error
+            } catch (error: java.security.GeneralSecurityException) {
+                android.util.Log.w("xcertplay", "AirPlayCrypto: native open failed, using BouncyCastle", error)
+            }
+        }
         val cipher = ChaCha20Poly1305()
         cipher.init(false, AEADParameters(KeyParameter(key), MAC_BITS, nonce, aad))
         val output = ByteArray(cipher.getOutputSize(ciphertextAndTag.size))
@@ -196,6 +193,61 @@ object AirPlayCrypto {
         val finalized = cipher.doFinal(output, processed)
         val outputLength = processed + finalized
         return if (outputLength == output.size) output else output.copyOf(outputLength)
+    }
+
+    /**
+     * Opens [ciphertextAndTag] straight into [output] and returns the plaintext length.
+     *
+     * The caller owns both buffers, which is what lets the screen stream decrypt a frame into a pooled
+     * buffer instead of allocating a fresh array per frame (see `docs/_digest/41` §9). Offsets let the
+     * audio path decrypt a packet in place inside its reused wire buffer.
+     */
+    fun chachaOpenInto(
+        key: ByteArray,
+        nonce: ByteArray,
+        ciphertextAndTag: ByteArray,
+        ciphertextOffset: Int,
+        ciphertextLength: Int,
+        aad: ByteArray,
+        aadOffset: Int,
+        aadLength: Int,
+        output: ByteArray,
+        outputOffset: Int,
+    ): Int {
+        if (nativeProvider != null) {
+            // Auth failures (AEADBadTagException) must propagate to the caller unchanged; only
+            // setup-level problems fall through to BouncyCastle (same contract as chachaOpen).
+            try {
+                return nativeAeadInto(
+                    javax.crypto.Cipher.DECRYPT_MODE,
+                    nativeOpenCiphers,
+                    key,
+                    nonce,
+                    aad,
+                    aadOffset,
+                    aadLength,
+                    ciphertextAndTag,
+                    ciphertextOffset,
+                    ciphertextLength,
+                    output,
+                    outputOffset,
+                )
+            } catch (error: javax.crypto.AEADBadTagException) {
+                throw error
+            } catch (error: java.security.GeneralSecurityException) {
+                android.util.Log.w("xcertplay", "AirPlayCrypto: native open-into failed, using BouncyCastle", error)
+            }
+        }
+        val aadSlice = if (aadOffset == 0 && aadLength == aad.size) {
+            aad
+        } else {
+            aad.copyOfRange(aadOffset, aadOffset + aadLength)
+        }
+        val cipher = ChaCha20Poly1305()
+        cipher.init(false, AEADParameters(KeyParameter(key), MAC_BITS, nonce, aadSlice))
+        val processed = cipher.processBytes(ciphertextAndTag, ciphertextOffset, ciphertextLength, output, outputOffset)
+        val finalized = cipher.doFinal(output, outputOffset + processed)
+        return processed + finalized
     }
 
     /** 12-byte nonce: four zero bytes followed by an eight-byte little-endian counter. */

@@ -1,24 +1,18 @@
 package com.shilapi.xcertplay.network
 
 import android.Manifest
-import android.app.AppOpsManager
 import android.content.Context
 import android.content.pm.PackageManager
-import android.location.LocationManager
 import android.net.wifi.SupplicantState
 import android.net.wifi.WifiManager
 import android.net.wifi.p2p.WifiP2pConfig
 import android.net.wifi.p2p.WifiP2pGroup
 import android.net.wifi.p2p.WifiP2pInfo
 import android.net.wifi.p2p.WifiP2pManager
-import android.os.Build
 import android.os.HandlerThread
 import android.os.Looper
 import android.provider.Settings
 import android.util.Log
-import androidx.annotation.RequiresApi
-import com.shilapi.xcertplay.compat.closeCompat
-import com.shilapi.xcertplay.compat.isLocationEnabledCompat
 import com.shilapi.xcertplay.transport.Iap2WirelessSecurity
 import java.io.IOException
 import java.net.Inet4Address
@@ -31,6 +25,9 @@ import java.util.Collections
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
+import com.shilapi.xcertplay.compat.systemService
+import com.shilapi.xcertplay.compat.systemServiceOrNull
+import com.shilapi.xcertplay.compat.hasPermissionCompat
 
 /**
  * Creates a temporary Wi-Fi Direct group owner, preferring 5 GHz, that can also be joined as a legacy AP.
@@ -47,8 +44,8 @@ class WifiP2pGroupManager(
         require(WifiP2pChannels.isValid(preferredChannel)) { "Unsupported Wi-Fi Direct channel: $preferredChannel" }
     }
     private val appContext = context.applicationContext
-    private val p2pManager = appContext.getSystemService(WifiP2pManager::class.java)
-        ?: throw WifiDirectSupport.unsupported()
+    private val p2pManager = appContext.systemService(WifiP2pManager::class.java)
+        ?: throw IllegalStateException("WifiP2pManager is unavailable")
     private val stateLock = Object()
     // The legacy channel API changes shared supplicant state, rather than this Channel object.
     // Keep selection, compensation and Channel.close ordered even when startup is cancelled.
@@ -57,7 +54,6 @@ class WifiP2pGroupManager(
     private val random = SecureRandom()
     private val configurationMemory = P2pConfigurationMemory(appContext)
     private var rememberedAttempt: P2pConfigurationMemory.Record? = null
-    private var pendingSuccess: (() -> Boolean)? = null
     private var carPlayConfirmed = false
     private val ownership = appContext.getSharedPreferences("carplay_wifi_p2p", Context.MODE_PRIVATE)
     private val ssidPrefix by lazy {
@@ -104,10 +100,7 @@ class WifiP2pGroupManager(
     }
 
     override fun start(timeoutMillis: Long): WirelessHotspotInfo {
-        val legacyChannels = Build.VERSION.SDK_INT < Build.VERSION_CODES.Q
-        if (legacyChannels) {
-            diagnostic("Wi-Fi P2P legacy channel API sdk=${Build.VERSION.SDK_INT}")
-        }
+        diagnostic("Wi-Fi P2P legacy channel API")
         check(Looper.myLooper() != Looper.getMainLooper()) {
             "WifiP2pGroupManager.start must not run on the main thread"
         }
@@ -130,18 +123,14 @@ class WifiP2pGroupManager(
         try {
             val station = readStation()
             val stationFrequency = station.alignmentFrequency
-            val fiveGhz = checkPrerequisites(station)
-            if (!fiveGhz && preferredChannel == WifiP2pChannels.AUTO) {
-                diagnostic("Wi-Fi P2P 5 GHz skipped: the Wi-Fi chip reports no 5 GHz band")
-            }
+            checkPrerequisites(station)
             val remembered = configurationMemory.read()
             val preferred = remembered?.takeIf {
                 preferredChannel == WifiP2pChannels.AUTO && it.stationMHz == stationFrequency
             }
-            diagnostic("Wi-Fi P2P channel preference=${WifiP2pChannels.describe(preferredChannel)} " +
+            diagnostic("Wi-Fi P2P channel preference=${if (preferredChannel == WifiP2pChannels.AUTO) "auto" else preferredChannel} " +
                 "frequencyMHz=${WifiP2pChannels.frequencyMhz(preferredChannel) ?: "auto"}")
             diagnostic(when {
-                WifiP2pChannels.band(preferredChannel) != null -> "Wi-Fi P2P remembered skipped=band_preference"
                 preferredChannel != WifiP2pChannels.AUTO -> "Wi-Fi P2P remembered skipped=manual_channel"
                 preferred != null -> {
                     val position = if (P2pStartupRecovery.plan(stationFrequency, preferred.request).first() == preferred.request)
@@ -155,7 +144,7 @@ class WifiP2pGroupManager(
                 appContext,
                 thread.looper,
                 createChannelListener(attempt),
-            )
+            ) ?: throw IOException("Wi-Fi Direct is unavailable on this head unit")
             attempt.channel = p2pChannel
             synchronized(stateLock) {
                 ensureStartActiveLocked(attempt)
@@ -163,36 +152,31 @@ class WifiP2pGroupManager(
                 callbackThread = thread
             }
 
-            if (!legacyChannels) logP2pState(attempt, p2pChannel)
             // Preferences disappear on reinstall, but the scoped namespace survives.
             val existing = requestGroupInfo(attempt, p2pChannel, REQUEST_POLL_NANOS, requireResponse = true)
             diagnostic("Wi-Fi P2P existingGroup=${existing != null}")
             if (existing != null) {
                 if (!P2pOwnership.canReclaim(existing.isGroupOwner, existing.networkName,
-                        ownership.getString("owned_ssid", null), ssidPrefix)) {
+                        ownership.getString("owned_ssid", null), ssidPrefix,
+                        ownership.getBoolean("owned_legacy_request", false))) {
                     throw P2pResetRequiredException()
                 }
+                // The group is ours again; the request marker is only for a group we created and
+                // never named (crash or detach between createGroup and the record below).
+                ownership.edit().remove("owned_legacy_request").apply()
                 diagnostic("Wi-Fi P2P reclaiming retained owned group")
-                val reclaimStarted = System.nanoTime()
                 removeGroupBlocking(p2pChannel, existing.networkName)
                 val removalDeadline = minOf(deadlineNanos, deadlineAfter(REMOVE_GROUP_TIMEOUT_MILLIS))
-                // The framework can hold group info back until the old interface is down: about
-                // 0.6 s on a Galaxy Note20 (Android 13), longer than one poll. Wait up to the
-                // removal deadline for each answer instead of calling the wait a failure.
-                while (requestGroupInfo(attempt, p2pChannel, remainingNanos(removalDeadline), requireResponse = true) != null) {
+                while (requestGroupInfo(attempt, p2pChannel, REQUEST_POLL_NANOS, requireResponse = true) != null) {
                     if (remainingNanos(removalDeadline) == 0L) throw IOException("Wi-Fi Direct reset did not finish")
                     synchronized(stateLock) { waitNanos(TimeUnit.MILLISECONDS.toNanos(100)) }
                 }
-                diagnostic("Wi-Fi P2P retained group removed afterMs=${(System.nanoTime() - reclaimStarted) / NANOS_PER_MILLISECOND}")
             }
 
             val creation = P2pStartupRecovery.create(
                 stationFrequency = stationFrequency,
                 preferred = preferred?.request,
                 preferredChannel = preferredChannel,
-                // Band-only requests need the API 29 WifiP2pConfig; the legacy path pins channels.
-                bandRequests = !legacyChannels,
-                fiveGhz = fiveGhz,
                 beforeRetry = {
                     ensureStartActive(attempt)
                     // Do not cancel discovery, toggle Wi-Fi, or remove a newly observed group.
@@ -204,27 +188,11 @@ class WifiP2pGroupManager(
                         throw P2pResetRequiredException()
                     }
                 },
-                busyCause = { rejection ->
-                    P2pHotspotConflict.failure(Build.VERSION.SDK_INT, CarHotspotStatus.isEnabled(appContext), rejection)
-                        ?.also { diagnostic("Wi-Fi P2P refused beside the car hotspot replyMs=${rejection.replyMillis}; not asking again") }
-                },
                 request = { selection ->
                     ensureStartActive(attempt)
                     if (remainingNanos(deadlineNanos) == 0L) throw IOException("Wi-Fi Direct startup timed out")
-                    if (legacyChannels) requestLegacyOperatingChannel(attempt, p2pChannel, selection)
-                    val config = if (legacyChannels || selection.mode == P2pCreationMode.SYSTEM_DEFAULT) null else {
-                        P2pConfigBuildDiagnostics.build(Build.VERSION.SDK_INT, selection, diagnostic) {
-                            val builder = WifiP2pConfig.Builder()
-                                .setNetworkName(credentials.ssid)
-                                .setPassphrase(credentials.passphrase)
-                            when (selection.mode) {
-                                P2pCreationMode.BAND_5_GHZ -> builder.setGroupOperatingBand(WifiP2pConfig.GROUP_OWNER_BAND_5GHZ)
-                                P2pCreationMode.BAND_2_GHZ -> builder.setGroupOperatingBand(WifiP2pConfig.GROUP_OWNER_BAND_2GHZ)
-                                else -> builder.setGroupOperatingFrequency(requireNotNull(selection.frequencyMHz))
-                            }
-                            builder.build()
-                        }
-                    }
+                    requestLegacyOperatingChannel(attempt, p2pChannel, selection)
+                    val config: WifiP2pConfig? = null
                     if (config != null && !ownership.edit().putString("owned_ssid", credentials.ssid).commit()) {
                         throw IOException("Could not record Wi-Fi P2P group ownership")
                     }
@@ -244,63 +212,33 @@ class WifiP2pGroupManager(
                     val usingRemembered = preferred?.request == selection
                     if (usingRemembered) synchronized(stateLock) { rememberedAttempt = preferred }
                     try {
-                        if (legacyChannels) {
-                            p2pManager.createGroup(p2pChannel, createActionListener(attempt, request))
-                        } else {
-                            p2pManager.createGroup(p2pChannel, config, createActionListener(attempt, request))
-                        }
+                        p2pManager.createGroup(p2pChannel, createActionListener(attempt, request))
                         awaitGroupCreated(attempt, request, deadlineNanos, timeoutMillis)
                     } catch (failure: P2pCreateRejected) {
-                        if (usingRemembered && failure.reason == WifiP2pManager.ERROR && preferred != null) {
-                            if (configurationMemory.forget(preferred)) diagnostic("Wi-Fi P2P remembered cleared=create_rejected")
+                        if (usingRemembered && failure.reason == WifiP2pManager.ERROR) {
+                            preferred?.let { remembered ->
+                                if (configurationMemory.forget(remembered)) {
+                                    diagnostic("Wi-Fi P2P remembered cleared=create_rejected")
+                                }
+                            }
                         }
                         throw failure
                     }
                 },
             )
-            val group = if (legacyChannels) {
-                awaitUsableGroupLegacy(attempt, p2pChannel, creation, deadlineNanos, timeoutMillis)
-            } else {
-                awaitUsableGroup(
-                    attempt = attempt,
-                    channel = p2pChannel,
-                    credentials = if (creation.mode == P2pCreationMode.SYSTEM_DEFAULT) null else credentials,
-                    deadlineNanos = deadlineNanos,
-                    timeoutMillis = timeoutMillis,
-                )
-            }
-            if (!ownership.edit().putString("owned_ssid", group.ssid).commit()) {
+            val group = awaitUsableGroupLegacy(attempt, p2pChannel, creation, deadlineNanos, timeoutMillis)
+            if (!ownership.edit().putString("owned_ssid", group.ssid)
+                    .remove("owned_legacy_request").commit()) {
                 throw IOException("Could not record Wi-Fi P2P group ownership")
             }
             diagnostic("Wi-Fi P2P ready mode=${creation.mode} band=${group.bandLabel} channel=${group.channel} " +
-                "frequencyMHz=${group.frequencyMHz} verified=${!legacyChannels}")
-            if (legacyChannels) {
-                diagnostic("Wi-Fi P2P channel requestedMHz=${creation.frequencyMHz ?: "auto"} " +
-                    "actualMHz=unavailable matched=unverified")
-            } else {
-                diagnostic("Wi-Fi P2P channel requestedMHz=${creation.frequencyMHz ?: "auto"} actualMHz=${group.frequencyMHz} matched=${creation.frequencyMHz?.let { it == group.frequencyMHz } ?: "system_selected"}")
-                val band = WifiP2pChannels.band(preferredChannel)
-                if (band != null) {
-                    // Any channel inside the chosen band is acceptable; the other band is not.
-                    if (!band.contains(group.frequencyMHz)) {
-                        throw P2pChannelUnavailableException(preferredChannel,
-                            "The car selected channel ${group.channel} (${group.bandLabel}) instead.")
-                    }
-                } else if (preferredChannel != WifiP2pChannels.AUTO && group.frequencyMHz != creation.frequencyMHz) {
-                    throw P2pChannelUnavailableException(preferredChannel,
-                        "The car selected channel ${group.channel} instead.")
-                }
-            }
+                "frequencyMHz=${group.frequencyMHz} verified=false")
+            diagnostic("Wi-Fi P2P channel requestedMHz=${creation.frequencyMHz ?: "auto"} " +
+                "actualMHz=unavailable matched=unverified")
             synchronized(stateLock) {
                 ensureStartActiveLocked(attempt)
                 created = true
                 startAttempt = null
-                // Manual experiments must not replace the proven automatic configuration.
-                pendingSuccess = if (!legacyChannels && preferredChannel == WifiP2pChannels.AUTO) {
-                    {
-                        configurationMemory.remember(creation, requireNotNull(group.frequencyMHz), stationFrequency)
-                    }
-                } else null
             }
             return group
         } catch (failure: Exception) {
@@ -310,14 +248,11 @@ class WifiP2pGroupManager(
         }
     }
 
-    override fun onCarPlayConfirmed() = synchronized(stateLock) {
-        if (closed || !created || carPlayConfirmed) return@synchronized
-        val save = pendingSuccess ?: return@synchronized
-        // Storage failure must not interrupt a working CarPlay session.
-        carPlayConfirmed = true
-        val saved = runCatching { save() }.getOrDefault(false)
-        diagnostic("Wi-Fi P2P remembered saved=$saved proof=authenticated_first_frame")
-    }
+    /**
+     * CS11: the remembered-configuration writer was removed with the API 21+ path; a legacy group
+     * gets its channel from the framework, so there is nothing to remember.
+     */
+    override fun onCarPlayConfirmed() = Unit
 
     override fun close() {
         val attempt: StartAttempt?
@@ -330,7 +265,6 @@ class WifiP2pGroupManager(
             if (!carPlayConfirmed) rememberedAttempt?.let {
                 if (configurationMemory.forget(it)) diagnostic("Wi-Fi P2P remembered cleared=session_unconfirmed")
             }
-            pendingSuccess = null
             attempt = startAttempt
             attempt?.stopped = true
             stateLock.notifyAll()
@@ -343,11 +277,10 @@ class WifiP2pGroupManager(
         }
 
         if (removeGroup && activeChannel != null) {
-            removeGroupBlocking(activeChannel)
+            removeGroupBlocking(activeChannel, allowWhenNameUnknown = removeGroup)
         }
         synchronized(legacyChannelLock) {
             if (activeChannel != null) releaseLegacyChannelRestriction(activeChannel)
-            activeChannel?.closeCompat()
         }
         activeThread?.quitSafely()
     }
@@ -376,21 +309,28 @@ class WifiP2pGroupManager(
                     false
                 } else true
             }
+            if (!removeDetachedGroup) {
+                // The legacy two-argument createGroup names the group itself, so the SSID cannot be
+                // recorded yet. Mark it only after the framework accepted the request: a marker left
+                // by a rejected attempt would let the next start delete another app's group.
+                if (!ownership.edit().putBoolean("owned_legacy_request", true).commit()) {
+                    diagnostic("Wi-Fi P2P ownership marker could not be written")
+                }
+            }
             if (removeDetachedGroup && activeChannel != null) {
-                removeGroup(activeChannel, waitForCallback = false)
+                removeGroup(activeChannel, waitForCallback = false, allowWhenNameUnknown = true)
             }
         }
 
         override fun onFailure(reason: Int) {
-            val replyMillis = (System.nanoTime() - request.createdNanos) / NANOS_PER_MILLISECOND
             synchronized(stateLock) {
                 if (request.completed || attempt.request !== request) return
                 request.completed = true
                 request.failure = P2pCreateRejected(reason,
-                    "Wi-Fi P2P createGroup failed: ${failureReason(reason)} (code=$reason)", replyMillis)
+                    "Wi-Fi P2P createGroup failed: ${failureReason(reason)} (code=$reason)")
                 stateLock.notifyAll()
             }
-            diagnostic("Wi-Fi P2P create rejected code=$reason reason=${failureReason(reason)} replyMs=$replyMillis")
+            diagnostic("Wi-Fi P2P create rejected code=$reason reason=${failureReason(reason)}")
         }
     }
 
@@ -502,86 +442,6 @@ class WifiP2pGroupManager(
         }
     }
 
-    @RequiresApi(Build.VERSION_CODES.Q)
-    private fun awaitUsableGroup(
-        attempt: StartAttempt,
-        channel: WifiP2pManager.Channel,
-        credentials: Credentials?,
-        deadlineNanos: Long,
-        timeoutMillis: Long,
-    ): WirelessHotspotInfo {
-        var lastReason = "group information was not available"
-        while (true) {
-            ensureStartActive(attempt)
-            val remainingNanos = remainingNanos(deadlineNanos)
-            if (remainingNanos <= 0) {
-                throw IOException(
-                    "Timed out after ${timeoutMillis}ms waiting for a usable Wi-Fi P2P group: " +
-                        lastReason,
-                )
-            }
-
-            val group = requestGroupInfo(
-                attempt = attempt,
-                channel = channel,
-                timeoutNanos = minOf(remainingNanos, REQUEST_POLL_NANOS),
-            )
-            if (group == null) continue
-            if (!group.isGroupOwner) {
-                throw IOException("Wi-Fi P2P device became a group client instead of owner")
-            }
-
-            val networkName = group.networkName?.takeIf { it.isNotBlank() }
-            if (credentials != null && networkName != null && networkName != credentials.ssid) {
-                throw IOException("Wi-Fi Direct returned an unexpected group")
-            }
-            val passphrase = group.passphrase?.takeIf { it.isNotBlank() }
-                ?: credentials?.passphrase
-            val interfaceName = group.getInterface()?.takeIf { it.isNotBlank() }
-            val frequencyMHz = group.frequency
-            val channelNumber = wifiFrequencyMhzToChannel(frequencyMHz)
-            if (
-                networkName == null || passphrase == null ||
-                interfaceName == null ||
-                frequencyMHz <= 0 ||
-                channelNumber == null
-            ) {
-                lastReason = "incomplete group details frequencyMHz=$frequencyMHz"
-                continue
-            }
-            val band = when {
-                is5Ghz(frequencyMHz) -> "5 GHz"
-                frequencyMHz in 2412..2484 -> "2.4 GHz"
-                else -> throw IOException("Wi-Fi P2P returned an unsupported band at ${frequencyMHz}MHz")
-            }
-
-            val hostAddress = awaitInterfaceAddress(attempt, interfaceName, deadlineNanos)
-                ?: requestConnectionAddress(
-                    attempt = attempt,
-                    channel = channel,
-                    timeoutNanos = minOf(remainingNanos(deadlineNanos), REQUEST_POLL_NANOS),
-                )
-            if (hostAddress == null) {
-                lastReason = "interface $interfaceName has no usable IPv6 or IPv4 address"
-                continue
-            }
-
-            return WirelessHotspotInfo(
-                ssid = networkName,
-                passphrase = passphrase,
-                security = groupSecurity(group),
-                channel = channelNumber,
-                frequencyMHz = frequencyMHz,
-                bssid = interfaceHardwareAddress(interfaceName)
-                    ?: group.owner?.deviceAddress?.takeIf { it.isNotBlank() },
-                interfaceName = interfaceName,
-                hostAddress = hostAddress,
-                bandLabel = band,
-                backend = WirelessHotspotBackend.WIFI_P2P,
-            )
-        }
-    }
-
     private fun awaitUsableGroupLegacy(
         attempt: StartAttempt,
         channel: WifiP2pManager.Channel,
@@ -635,7 +495,7 @@ class WifiP2pGroupManager(
             return WirelessHotspotInfo(
                 ssid = networkName,
                 passphrase = passphrase,
-                security = groupSecurity(group),
+                security = groupSecurity(),
                 channel = requestedChannel,
                 frequencyMHz = creation.frequencyMHz,
                 bssid = interfaceHardwareAddress(interfaceName)
@@ -741,43 +601,22 @@ class WifiP2pGroupManager(
 
     @Suppress("DEPRECATION")
     private fun readStation(): Station = runCatching {
-        val info = appContext.getSystemService(WifiManager::class.java)?.connectionInfo
-        Station(info?.supplicantState, info?.frequency?.takeIf { it > 0 })
+        val info = appContext.systemServiceOrNull(WifiManager::class.java)?.connectionInfo
+        Station(info?.supplicantState, null)
     }.getOrDefault(Station(null, null))
 
-    /** Returns false only when Wi-Fi is on and reports no 5 GHz band; it also reads false while Wi-Fi is off. */
-    private fun checkPrerequisites(station: Station): Boolean {
-        val wifi = appContext.getSystemService(WifiManager::class.java)
-        val fiveGhzSupported = runCatching { wifi?.is5GHzBandSupported }.getOrNull()
+    private fun checkPrerequisites(station: Station) {
+        val wifi = appContext.systemServiceOrNull(WifiManager::class.java)
         val wifiEnabled = runCatching { wifi?.isWifiEnabled }.getOrNull()
-        val locationEnabled = runCatching {
-            appContext.getSystemService(LocationManager::class.java)?.isLocationEnabledCompat()
-        }.getOrNull()
-        val required = if (Build.VERSION.SDK_INT >= 33) Manifest.permission.NEARBY_WIFI_DEVICES
-            else Manifest.permission.ACCESS_FINE_LOCATION
-        val granted = appContext.checkSelfPermission(required) == PackageManager.PERMISSION_GRANTED
-        val locationAccessMode = if (Build.VERSION.SDK_INT in 29..32) runCatching {
-            appContext.getSystemService(AppOpsManager::class.java)?.unsafeCheckOpNoThrow(
-                AppOpsManager.OPSTR_FINE_LOCATION, android.os.Process.myUid(), appContext.packageName)
-        }.getOrNull() else null
-        diagnostic("Wi-Fi P2P preflight wifiEnabled=$wifiEnabled locationEnabled=$locationEnabled permissionGranted=$granted locationAccessMode=${locationAccessMode ?: "unknown"} stationMHz=${station.alignmentFrequency ?: "unknown"} stationState=${station.state ?: "unknown"} reportedStationMHz=${station.reportedFrequency ?: "unknown"} fiveGhzSupported=${fiveGhzSupported ?: "unknown"}")
-        if (!granted) throw IOException(if (Build.VERSION.SDK_INT >= 33)
-            "Allow Nearby devices for DiPlay in the head unit's app permissions"
-            else "Allow precise Location for DiPlay in the head unit's app permissions")
+        val granted = appContext.hasPermissionCompat(Manifest.permission.ACCESS_FINE_LOCATION)
+        diagnostic("Wi-Fi P2P preflight wifiEnabled=$wifiEnabled permissionGranted=$granted " +
+            "stationMHz=${station.alignmentFrequency ?: "unknown"} stationState=${station.state ?: "unknown"}")
+        if (!granted) {
+            throw IOException("Allow precise Location for DiPlay in the head unit's app permissions")
+        }
         if (wifiEnabled == false) throw IOException("Turn on Wi-Fi in the head unit's settings, then reconnect")
         // Location mode is diagnostic only: AOSP createGroup does not require it to be on.
         // Do not block firmware where Wi-Fi Direct works with Location services disabled.
-        return !(wifiEnabled == true && fiveGhzSupported == false)
-    }
-
-    @RequiresApi(Build.VERSION_CODES.Q)
-    private fun logP2pState(attempt: StartAttempt, channel: WifiP2pManager.Channel) {
-        val result = AtomicReference<Int?>()
-        val latch = CountDownLatch(1)
-        p2pManager.requestP2pState(channel) { state -> result.set(state); latch.countDown() }
-        await(latch, REQUEST_POLL_NANOS)
-        ensureStartActive(attempt)
-        diagnostic("Wi-Fi P2P frameworkState=${result.get() ?: "unknown"}")
     }
 
     private fun interfaceHardwareAddress(interfaceName: String): String? =
@@ -792,27 +631,8 @@ class WifiP2pGroupManager(
         null
     }
 
-    private fun groupSecurity(group: WifiP2pGroup): Iap2WirelessSecurity {
-        if (Build.VERSION.SDK_INT < 36) return Iap2WirelessSecurity.WPA_WPA2
-        return when (group.securityType) {
-            WifiP2pGroup.SECURITY_TYPE_WPA2_PSK -> Iap2WirelessSecurity.WPA_WPA2
-            WifiP2pGroup.SECURITY_TYPE_WPA3_COMPATIBILITY ->
-                Iap2WirelessSecurity.WPA3_TRANSITION
-            WifiP2pGroup.SECURITY_TYPE_WPA3_SAE -> Iap2WirelessSecurity.WPA3_ONLY
-            // Several vendor supplicants report an authentication key management the framework
-            // cannot classify, which surfaces as UNKNOWN rather than as a concrete cipher suite.
-            // The group itself is still the plain WPA2-PSK group this device creates by default,
-            // so keep the assumption every older Android release relies on instead of aborting a
-            // bring-up that has already resolved its SSID, band, interface and host address.
-            WifiP2pGroup.SECURITY_TYPE_UNKNOWN -> {
-                diagnostic("Wi-Fi P2P security type not reported by the framework; assuming WPA2-PSK")
-                Iap2WirelessSecurity.WPA_WPA2
-            }
-            else -> throw IOException(
-                "Unsupported Wi-Fi P2P security type: ${group.securityType}",
-            )
-        }
-    }
+    /** CS11: this device always creates a plain WPA2-PSK group. */
+    private fun groupSecurity(): Iap2WirelessSecurity = Iap2WirelessSecurity.WPA_WPA2
 
     private fun randomCredentials(): Credentials = Credentials(
         ssid = "$ssidPrefix${randomToken(4)}",
@@ -859,17 +679,22 @@ class WifiP2pGroupManager(
         }
         synchronized(legacyChannelLock) {
             if (failedChannel != null) releaseLegacyChannelRestriction(failedChannel)
-            failedChannel?.closeCompat()
         }
         failedThread?.quitSafely()
     }
 
-    private fun removeGroupBlocking(channel: WifiP2pManager.Channel, expectedName: String? = observedCreatedName ?: requestedName) {
-        removeGroup(channel, waitForCallback = true, expectedName = expectedName)
+    private fun removeGroupBlocking(
+        channel: WifiP2pManager.Channel,
+        expectedName: String? = observedCreatedName ?: requestedName,
+        allowWhenNameUnknown: Boolean = false,
+    ) {
+        removeGroup(channel, waitForCallback = true, expectedName = expectedName,
+            allowWhenNameUnknown = allowWhenNameUnknown)
     }
 
     private fun removeGroup(channel: WifiP2pManager.Channel, waitForCallback: Boolean,
-        expectedName: String? = observedCreatedName ?: requestedName) {
+        expectedName: String? = observedCreatedName ?: requestedName,
+        allowWhenNameUnknown: Boolean = false) {
         val latch = CountDownLatch(1)
         try {
             p2pManager.requestGroupInfo(channel) { current ->
@@ -879,8 +704,10 @@ class WifiP2pGroupManager(
                 }
                 // Cleanup needs this attempt's exact identity. The reinstall namespace used at
                 // startup is broader and could also match a newer DiPlay session.
-                val ours = current.isGroupOwner && !expectedName.isNullOrBlank() &&
-                    current.networkName == expectedName
+                // When this manager created the group but the legacy framework has not reported
+                // its generated name yet, "owner" is the only identity available.
+                val nameMatches = expectedName?.let { current.networkName == it } ?: allowWhenNameUnknown
+                val ours = current.isGroupOwner && nameMatches
                 if (!ours) {
                     diagnostic("Wi-Fi P2P cleanup skipped=another_app_owns_group")
                     latch.countDown()
@@ -937,7 +764,6 @@ class WifiP2pGroupManager(
         else -> "reason $reason"
     }
 
-    private fun is5Ghz(frequencyMHz: Int): Boolean = frequencyMHz in 5150..5895
 
     private class StartAttempt {
         var channel: WifiP2pManager.Channel? = null
@@ -949,7 +775,6 @@ class WifiP2pGroupManager(
     }
 
     private class CreateRequest {
-        val createdNanos = System.nanoTime()
         var completed = false
         var failure: P2pCreateRejected? = null
     }
