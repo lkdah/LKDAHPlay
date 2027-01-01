@@ -342,7 +342,7 @@ class CarPlayHostActivity : ComponentActivity() {
     private var displayScalePercent = 100
     private var displayScaleTenths = CarPlayDisplayScale.DEFAULT_TENTHS
     private var uiScalePercent = CarPlayUiScale.DEFAULT
-    private var displayDiagnosticAttempt: String? = null
+    @Volatile private var displayDiagnosticAttempt: String? = null
     private var advancedAudioChannelMappingSupported = false
     private var advancedAudioChannelMapping = false
     private var navigationStreamType = 14
@@ -516,25 +516,7 @@ class CarPlayHostActivity : ComponentActivity() {
     private var usbDetachReceiverRegistered = false
 
     /**
-     * 会话掉线后一直没回来（无线断开、有线链路失效但没拔线）时的兜底：到点就结束 CarPlay
-     * 并回到首页，而不是让冻结的画面留在前台。重连尝试期间每掉一次线都会重新计时，
-     * 所以短暂抖动不会误判（车主 2026-11-11：连接断了就不该还停在 CarPlay 界面）。
-     */
-    private val sessionLossDeadline = object : Runnable {
-        override fun run() {
-            if (shuttingDown.get() || isFinishing || isDestroyed) return
-            // 用户在设置页时先不动：他可能正在改连接参数，菜单关闭后由 recoveryPendingAfterMenu 接手。
-            if (menuOpen) {
-                mainHandler.postDelayed(this, 1_000L)
-                return
-            }
-            if (!CarPlayBackgroundSession.isOwner(this@CarPlayHostActivity)) return
-            abandonSession("session did not come back within ${SESSION_LOSS_GRACE_MILLIS}ms; closing CarPlay")
-        }
-    }
-
-    /**
-     * 结束会话并离开 CarPlay 界面。两个入口（拔线、掉线超时）都走这里：
+     * 结束会话并离开 CarPlay 界面。拔线走这里。掉线后按事件重连，慢握手本身不结束会话。
      * 会话还在 store 里就交给它自己的 stop 回调；重连中 store 已被清掉，就直接走本实例的
      * shutdown——否则 `hasSession()` 为 false 时 stop() 什么也不会做，窗口会留在原地。
      */
@@ -603,7 +585,12 @@ class CarPlayHostActivity : ComponentActivity() {
     private val pollConfiguration = object : Runnable {
         override fun run() {
             refreshConfiguration(source = ThemeModeDiagnostics.Source.POLL)
-            mainHandler.postDelayed(this, CONFIGURATION_POLL_INTERVAL_MILLIS)
+            val delay = if (activeAirPlaySession != null) {
+                CONFIGURATION_POLL_ACTIVE_MILLIS
+            } else {
+                CONFIGURATION_POLL_INTERVAL_MILLIS
+            }
+            mainHandler.postDelayed(this, delay)
         }
     }
     private val applyDisplaySize = Runnable {
@@ -1245,7 +1232,6 @@ class CarPlayHostActivity : ComponentActivity() {
         mainHandler.removeCallbacks(reportVideoFps)
         mainHandler.removeCallbacks(noPictureCheck)
         mainHandler.removeCallbacks(usbDetachGrace)
-        mainHandler.removeCallbacks(sessionLossDeadline)
         if (usbDetachReceiverRegistered) {
             runCatching { unregisterReceiver(usbDetachReceiver) }
             usbDetachReceiverRegistered = false
@@ -2202,8 +2188,6 @@ class CarPlayHostActivity : ComponentActivity() {
                     }
                     activeAirPlaySession = session
                     CarPlayBackgroundSession.active = true
-                    // 会话回来了：取消掉线兜底计时，冻结画面不会被误判成“一直没连上”。
-                    mainHandler.removeCallbacks(sessionLossDeadline)
                     refreshVideoFps()
                     reconnectAttempts = 0
                     logThemeState(ThemeModeDiagnostics.Source.SESSION_ACTIVE, resources.configuration)
@@ -2334,6 +2318,18 @@ class CarPlayHostActivity : ComponentActivity() {
                 if (message.startsWith(CarPlayController.CONNECTION_DIAGNOSTIC_PREFIX + " ")) {
                     // Retain old-controller teardown evidence without accepting its UI/session state.
                     AsyncDiagnosticLog.append(diagnosticLog, message)
+                    return
+                }
+                // During a live picture the UI thread is already feeding touch and, on TextureView,
+                // drawing frames. Keep diagnostic lines off that thread once the session is up.
+                if (CarPlayBackgroundSession.active && !menuOpen) {
+                    if (controllerGeneration != restartGeneration) return
+                    DisplayDiagnosticSnapshot.record(this@CarPlayHostActivity, displayDiagnosticAttempt, message)
+                    if (message.startsWith(PROTOCOL_TRACE_PREFIX)) {
+                        appendFileLog(message)
+                    } else {
+                        appendLog(message)
+                    }
                     return
                 }
                 runOnUiThread {
@@ -2842,11 +2838,17 @@ class CarPlayHostActivity : ComponentActivity() {
         // 所以写进 SharedPreferences；成功建立会话时再清除（onSessionActive）。
         AirPlayPersistence.saveLastConnectionProblem(this, reason)
         if (menuOpen) recoveryPendingAfterMenu = true
-        if (shuttingDown.get() || menuOpen || handshakeResetInProgress || startupRetryStopped) return
-        // 掉线兜底：这么久还没恢复就结束 CarPlay 回首页（有线拔线另有 1.5 s 的快路径）。
-        // 每次掉线都重新计时；会话真正回来时在 onSessionActive 里取消。
-        mainHandler.removeCallbacks(sessionLossDeadline)
-        mainHandler.postDelayed(sessionLossDeadline, SESSION_LOSS_GRACE_MILLIS)
+        if (
+            !CarPlayReconnectPolicy.shouldRetry(
+                owner = true,
+                shuttingDown = shuttingDown.get(),
+                userCancelled = startupRetryStopped,
+                handshakeResetInProgress = handshakeResetInProgress,
+                menuOpen = menuOpen,
+            )
+        ) {
+            return
+        }
         if (reconnectScheduled) return
         // The session is gone from here on, and wired loss is retried indefinitely, so nothing else
         // will ever stop the watchdogs: arm the grace that gives the phone its Bluetooth back.
@@ -2865,10 +2867,8 @@ class CarPlayHostActivity : ComponentActivity() {
         val generation = restartGeneration
         val delayMillis = if (startupDelay != null) {
             startupDelay
-        } else if (reason.contains("AirPlay iAP tunnel", ignoreCase = true)) {
-            IAP_TUNNEL_RECONNECT_DELAY_MILLIS
         } else {
-            (RECONNECT_DELAY_MILLIS * (1L shl reconnectAttempts.coerceAtMost(4))).coerceAtMost(30_000L)
+            CarPlayReconnectPolicy.delayMillis(reconnectAttempts, reason, null)
         }
         reconnectAttempts += 1
         appendLog("$reason; retrying in ${delayMillis}ms generation=$generation startupFailure=$startupFailure startupRetries=${startupRetryBudget.retries}")
@@ -2877,9 +2877,13 @@ class CarPlayHostActivity : ComponentActivity() {
                 reconnectScheduled = false
                 if (menuOpen && generation == restartGeneration) recoveryPendingAfterMenu = true
                 if (
-                    shuttingDown.get() ||
-                    menuOpen ||
-                    handshakeResetInProgress || startupRetryStopped ||
+                    !CarPlayReconnectPolicy.shouldRetry(
+                        owner = CarPlayBackgroundSession.isOwner(this@CarPlayHostActivity),
+                        shuttingDown = shuttingDown.get(),
+                        userCancelled = startupRetryStopped,
+                        handshakeResetInProgress = handshakeResetInProgress,
+                        menuOpen = menuOpen,
+                    ) ||
                     generation != restartGeneration
                 ) {
                     return@postDelayed
@@ -3669,9 +3673,6 @@ class CarPlayHostActivity : ComponentActivity() {
         /** 拔线后等这么久再确认手机不在总线上（软重枚举 / 重新插回都会先产生 detach）。 */
         private const val USB_DETACH_GRACE_MILLIS = 1_500L
 
-        /** 会话掉线后最多等这么久；仍没有新的会话就结束 CarPlay 回首页（无线与有线共用）。 */
-        private const val SESSION_LOSS_GRACE_MILLIS = 30_000L
-
         /** Wait at most this long for the first main-screen frame before coming forward anyway. */
         private const val FIRST_FRAME_FORWARD_TIMEOUT_MILLIS = 15_000L
         private const val FIRST_FRAME_POLL_MILLIS = 100L
@@ -3691,8 +3692,7 @@ class CarPlayHostActivity : ComponentActivity() {
         const val LOG_RETENTION_MILLIS = 5 * 60_000L
         const val DISPLAY_CHANGE_DEBOUNCE_MILLIS = 500L
         const val CONFIGURATION_POLL_INTERVAL_MILLIS = 2_000L
-        const val RECONNECT_DELAY_MILLIS = 2_000L
-        const val IAP_TUNNEL_RECONNECT_DELAY_MILLIS = 15_000L
+        const val CONFIGURATION_POLL_ACTIVE_MILLIS = 5_000L
         /**
          * How long a lost session may stay lost before the phone gets its Bluetooth back. Long enough
          * that a cable that merely moved (or an iAP tunnel that is being rebuilt) comes back first, so

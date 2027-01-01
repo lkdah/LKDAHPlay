@@ -1812,19 +1812,19 @@ private class AudioRenderer(
                 }
             }
             AudioCodecKind.OPUS -> {
-                val accessUnit = rtp.copyOfRange(12, rtp.size)
-                if (accessUnit.size < MIN_OPUS_PACKET_BYTES) {
+                val auBytes = rtp.size - RTP_HEADER_BYTES
+                if (auBytes < MIN_OPUS_PACKET_BYTES) {
                     shortOpusPackets++
                     if (!firstOpusShortPacketLogged) {
                         firstOpusShortPacketLogged = true
                         Log.i(
                             TAG,
-                            "audio Opus skipping short packet bytes=${accessUnit.size}",
+                            "audio Opus skipping short packet bytes=$auBytes",
                         )
                     }
                     return
                 }
-                feedCodec(accessUnit, timestampUs)
+                feedOpus(rtp, RTP_HEADER_BYTES, auBytes, timestampUs)
             }
         }
     }
@@ -1832,10 +1832,10 @@ private class AudioRenderer(
     private fun sampleTimestampUs(sample: Int): Long =
         (sample.toLong() and 0xffff_ffffL) * 1_000_000L / format.sampleRate
 
-    private fun feedCodec(payload: ByteArray, presentationTimeUs: Long) {
+    private fun feedOpus(rtp: ByteArray, offset: Int, length: Int, presentationTimeUs: Long) {
         softwareOpus?.let { decoder ->
             diagnosticStage = "software-opus"
-            val decoded = runCatching { decoder.decode(payload, 0, payload.size) }.getOrNull()
+            val decoded = runCatching { decoder.decode(rtp, offset, length) }.getOrNull()
             if (decoded != null && decoded.isNotEmpty()) {
                 outputBuffers++
                 writePcm(decoded)
@@ -1845,7 +1845,7 @@ private class AudioRenderer(
             return
         }
         feedCodecStreaming(presentationTimeUs) { input ->
-            if (payload.size > input.remaining()) 0 else payload.size.also { input.put(payload) }
+            if (length > input.remaining()) 0 else length.also { input.put(rtp, offset, length) }
         }
     }
 
@@ -1864,7 +1864,7 @@ private class AudioRenderer(
      * value alone, so a [write] that mis-reports its length can never enqueue uninitialized bytes.
      *
      * Only the MediaCodec path goes through here; the bundled software Opus decoder has its own
-     * buffer protocol and is handled by [feedCodec] before this is reached.
+     * buffer protocol and is handled by [feedOpus] before this is reached.
      */
     private inline fun feedCodecStreaming(
         presentationTimeUs: Long,

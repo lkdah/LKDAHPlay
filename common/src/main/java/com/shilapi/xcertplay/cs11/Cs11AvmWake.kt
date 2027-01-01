@@ -28,11 +28,14 @@ internal object Cs11AvmWake {
     @Volatile private var lastWakeReason: String? = null
     @Volatile private var returnToCarPlay = false
 
-    fun tick(context: Context): String? {
+    fun tick(context: Context): String? =
+        tick(context, currentGear(), currentIndicator(), currentRadar())
+
+    fun tick(context: Context, gear: Int, indicator: Int, radarCm: Int): String? {
         val reason = Cs11AvmReturn.wakeReason(
-            gear = currentGear(),
-            indicator = currentIndicator(),
-            radarCm = currentRadar(),
+            gear = gear,
+            indicator = indicator,
+            radarCm = radarCm,
             reverseEnabled = reverseEnabled,
             turnEnabled = turnEnabled,
             radarEnabled = radarEnabled,
@@ -97,12 +100,7 @@ internal object Cs11AvmWake {
 
     private fun currentRadar(): Int {
         if (!Cs11CarBus.available()) return 0
-        return listOf(
-            "GET_SnsrParkAssiFrnt_DstOfSnsrInsdLe",
-            "GET_SnsrParkAssiFrnt_DstOfSnsrInsdRi",
-            "GET_SnsrParkAssiRe_DstOfSnsrInsdLe",
-            "GET_SnsrParkAssiRe_DstOfSnsrInsdRi",
-        ).mapNotNull { Cs11CarBus.getInt(it) }.filter { it > 0 }.minOrNull() ?: 0
+        return RADAR_SIGNALS.mapNotNull { Cs11CarBus.getInt(it) }.filter { it > 0 }.minOrNull() ?: 0
     }
 
     private fun invokeAvm(start: Boolean): Boolean = runCatching {
@@ -126,6 +124,13 @@ internal object Cs11AvmWake {
         method.invoke(service)
         true
     }.getOrDefault(false)
+
+    private val RADAR_SIGNALS = listOf(
+        "GET_SnsrParkAssiFrnt_DstOfSnsrInsdLe",
+        "GET_SnsrParkAssiFrnt_DstOfSnsrInsdRi",
+        "GET_SnsrParkAssiRe_DstOfSnsrInsdLe",
+        "GET_SnsrParkAssiRe_DstOfSnsrInsdRi",
+    )
 
     private const val TAG = "LKDAHPlay-Avm"
 }

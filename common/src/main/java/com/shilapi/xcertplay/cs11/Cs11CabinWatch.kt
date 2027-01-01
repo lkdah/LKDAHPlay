@@ -2,8 +2,10 @@ package com.shilapi.xcertplay.cs11
 
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.Context
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.widget.Toast
 import com.shilapi.xcertplay.compat.WorkerThreads
 import java.lang.ref.WeakReference
@@ -13,6 +15,7 @@ import java.lang.ref.WeakReference
  * when R gear, the turn signal, or close radar ends.
  *
  * Overlay and departure reminders attach to whichever LKDAHPlay screen is in front.
+ * One worker thread does the car-bus reads; the old path started a new thread every second.
  */
 internal object Cs11CabinWatch {
     fun interface OverlayListener {
@@ -23,31 +26,27 @@ internal object Cs11CabinWatch {
     private var reader: Cs11DriveReader? = null
     private var overlayListener: OverlayListener? = null
     private var host = WeakReference<Activity>(null)
+    private var app: Context? = null
     private var started = false
-    private var busy = false
     private var lastDepartureDoorOpen = false
+    private var lastOverlayModel: Cs11DriveOverlayModel? = null
     private var lastDepartureText = "尚未检查。P 档开门后会核对本车能读到的车窗、天窗、舱盖、胎压和灯光。"
     @Volatile var lastDepartureReminder: String = lastDepartureText
         private set
 
-    private val tick = object : Runnable {
-        override fun run() {
-            poll()
-            main.postDelayed(this, 1_000)
-        }
-    }
-
     fun start(activity: Activity) {
         host = WeakReference(activity)
+        app = activity.applicationContext
         if (reader == null) reader = Cs11DriveReader(activity.applicationContext)
         if (!started) {
             started = true
-            main.post(tick)
+            WorkerThreads.startDaemon("lkdah-cabin") { loop() }
         }
     }
 
     fun attachOverlay(listener: OverlayListener) {
         overlayListener = listener
+        lastOverlayModel = null
     }
 
     fun detachOverlay(listener: OverlayListener) {
@@ -56,23 +55,57 @@ internal object Cs11CabinWatch {
 
     fun currentHost(): Activity? = host.get()
 
-    private fun poll() {
-        if (busy) return
-        val activity = host.get() ?: return
-        val driveReader = reader ?: return
-        busy = true
-        WorkerThreads.start("lkdah-cabin") {
-            val overlayStatus = runCatching { driveReader.overlayStatus() }.getOrNull()
-            val departure = runCatching { driveReader.departureState() }.getOrNull()
-            main.post {
-                busy = false
-                Cs11AvmWake.tick(activity)
-                if (overlayStatus != null) {
-                    overlayListener?.onOverlay(Cs11DriveWarnings.overlay(overlayStatus), overlayStatus)
-                }
-                if (departure != null) handleDeparture(departure)
+    private fun loop() {
+        while (started) {
+            pollOnce()
+            val interval = Cs11CabinWatchSchedule.intervalMillis(screenOn())
+            try {
+                Thread.sleep(interval)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                return
             }
         }
+    }
+
+    private fun pollOnce() {
+        val activity = host.get() ?: return
+        val driveReader = reader ?: return
+        val screenOn = screenOn()
+        val overlayAttached = overlayListener != null
+        val overlayStatus = if (Cs11CabinWatchSchedule.readOverlay(screenOn, overlayAttached)) {
+            runCatching { driveReader.overlayStatus() }.getOrNull()
+        } else {
+            null
+        }
+        val departure = if (Cs11CabinWatchSchedule.readDeparture(screenOn)) {
+            runCatching { driveReader.departureState(overlayStatus) }.getOrNull()
+        } else {
+            null
+        }
+        val avm = if (Cs11CabinWatchSchedule.readAvm()) {
+            runCatching { driveReader.avmSignals(overlayStatus?.gear) }.getOrNull()
+        } else {
+            null
+        }
+        main.post {
+            if (avm != null) Cs11AvmWake.tick(activity, avm.gear, avm.indicator, avm.radarCm)
+            if (overlayStatus != null) {
+                val model = Cs11DriveWarnings.overlay(overlayStatus)
+                if (model != lastOverlayModel) {
+                    lastOverlayModel = model
+                    overlayListener?.onOverlay(model, overlayStatus)
+                }
+            }
+            if (departure != null) handleDeparture(departure)
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun screenOn(): Boolean {
+        val context = app ?: return true
+        val power = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
+        return power?.isScreenOn ?: true
     }
 
     private fun handleDeparture(state: Cs11DepartureState) {

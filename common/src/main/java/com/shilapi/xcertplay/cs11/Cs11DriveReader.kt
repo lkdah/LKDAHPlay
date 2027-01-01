@@ -1,6 +1,7 @@
 package com.shilapi.xcertplay.cs11
 
 import android.content.Context
+import java.lang.reflect.Method
 
 /**
  * Lightweight CS11 reads for the driving overlay, 360 return, and departure check.
@@ -11,6 +12,8 @@ import android.content.Context
 internal class Cs11DriveReader(context: Context) {
     private val app = context.applicationContext
     private var vehicle: Any? = null
+    private val methods = HashMap<String, Method>()
+    private var lastDoorCodes: List<Pair<String, Int?>>? = null
 
     fun connect() {
         if (vehicle == null) {
@@ -36,6 +39,7 @@ internal class Cs11DriveReader(context: Context) {
             "左后车门" to Cs11CarBus.getInt("GET_DoorDrvrReSts"),
             "右后车门" to Cs11CarBus.getInt("GET_DoorPassReSts"),
         )
+        lastDoorCodes = doors
         return Cs11DriveStatus(
             available = Cs11CarBus.available() || vehicle != null,
             speedKmh = speed,
@@ -59,17 +63,18 @@ internal class Cs11DriveReader(context: Context) {
         )
     }
 
-    fun departureState(): Cs11DepartureState {
+    fun departureState(overlay: Cs11DriveStatus? = null): Cs11DepartureState {
         connect()
-        val overlay = overlayStatus()
+        val status = overlay ?: overlayStatus()
+        val doors = lastDoorCodes ?: listOf(
+            "主驾车门" to Cs11CarBus.getInt("GET_DoorDrvrSts"),
+            "副驾车门" to Cs11CarBus.getInt("GET_DoorPassSts"),
+            "左后车门" to Cs11CarBus.getInt("GET_DoorDrvrReSts"),
+            "右后车门" to Cs11CarBus.getInt("GET_DoorPassReSts"),
+        )
         return Cs11DepartureState(
-            gear = overlay.gear,
-            doors = listOf(
-                "主驾车门" to Cs11CarBus.getInt("GET_DoorDrvrSts"),
-                "副驾车门" to Cs11CarBus.getInt("GET_DoorPassSts"),
-                "左后车门" to Cs11CarBus.getInt("GET_DoorDrvrReSts"),
-                "右后车门" to Cs11CarBus.getInt("GET_DoorPassReSts"),
-            ),
+            gear = status.gear,
+            doors = doors,
             windows = listOf(
                 "主驾车窗" to Cs11CarBus.getInt("GET_WinPosnStsAtDrvr"),
                 "副驾车窗" to Cs11CarBus.getInt("GET_WinPosnStsAtPass"),
@@ -81,16 +86,16 @@ internal class Cs11DriveReader(context: Context) {
             trunk = Cs11CarBus.getInt("GET_TrSts"),
             fuelFlap = Cs11CarBus.getInt("GET_TankFlapSts"),
             tiresKpa = listOf(
-                "左前胎压" to overlay.tiresKpa.getOrNull(0),
-                "右前胎压" to overlay.tiresKpa.getOrNull(1),
-                "左后胎压" to overlay.tiresKpa.getOrNull(2),
-                "右后胎压" to overlay.tiresKpa.getOrNull(3),
+                "左前胎压" to status.tiresKpa.getOrNull(0),
+                "右前胎压" to status.tiresKpa.getOrNull(1),
+                "左后胎压" to status.tiresKpa.getOrNull(2),
+                "右后胎压" to status.tiresKpa.getOrNull(3),
             ),
             tireMonitor = listOf(
-                "左前胎压" to overlay.tireMonitor.getOrNull(0),
-                "右前胎压" to overlay.tireMonitor.getOrNull(1),
-                "左后胎压" to overlay.tireMonitor.getOrNull(2),
-                "右后胎压" to overlay.tireMonitor.getOrNull(3),
+                "左前胎压" to status.tireMonitor.getOrNull(0),
+                "右前胎压" to status.tireMonitor.getOrNull(1),
+                "左后胎压" to status.tireMonitor.getOrNull(2),
+                "右后胎压" to status.tireMonitor.getOrNull(3),
             ),
             lights = listOf(
                 "远光灯" to Cs11CarBus.getInt("GET_BeamHiIndcn"),
@@ -98,7 +103,17 @@ internal class Cs11DriveReader(context: Context) {
                 "前雾灯" to Cs11CarBus.getInt("GET_FogIndcnFrnt"),
                 "后雾灯" to Cs11CarBus.getInt("GET_FogIndcnReDisp"),
             ),
-            fuelLowFlag = overlay.fuelLowFlag || Cs11DriveWarnings.fuelLow(overlay),
+            fuelLowFlag = status.fuelLowFlag || Cs11DriveWarnings.fuelLow(status),
+        )
+    }
+
+    fun avmSignals(knownGear: Int?): Cs11AvmSignals {
+        connect()
+        val radar = RADAR_SIGNALS.mapNotNull { Cs11CarBus.getInt(it) }.filter { it > 0 }.minOrNull() ?: 0
+        return Cs11AvmSignals(
+            gear = knownGear ?: Cs11CarBus.getInt("GET_GearLvrIndcn") ?: 0,
+            indicator = Cs11CarBus.getInt("GET_IndcrSts") ?: 0,
+            radarCm = radar,
         )
     }
 
@@ -109,6 +124,27 @@ internal class Cs11DriveReader(context: Context) {
 
     private fun invoke(target: Any?, name: String): Any? {
         if (target == null) return null
-        return runCatching { target.javaClass.getMethod(name).invoke(target) }.getOrNull()
+        return runCatching {
+            val key = target.javaClass.name + "#" + name
+            val method = synchronized(methods) {
+                methods[key] ?: target.javaClass.getMethod(name).also { methods[key] = it }
+            }
+            method.invoke(target)
+        }.getOrNull()
+    }
+
+    private companion object {
+        val RADAR_SIGNALS = listOf(
+            "GET_SnsrParkAssiFrnt_DstOfSnsrInsdLe",
+            "GET_SnsrParkAssiFrnt_DstOfSnsrInsdRi",
+            "GET_SnsrParkAssiRe_DstOfSnsrInsdLe",
+            "GET_SnsrParkAssiRe_DstOfSnsrInsdRi",
+        )
     }
 }
+
+internal data class Cs11AvmSignals(
+    val gear: Int,
+    val indicator: Int,
+    val radarCm: Int,
+)
