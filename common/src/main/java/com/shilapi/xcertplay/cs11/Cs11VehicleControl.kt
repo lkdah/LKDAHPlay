@@ -37,6 +37,46 @@ internal class Cs11VehicleControl(private val reader: Cs11VehicleReader) {
     fun setDriverSeatHeat(on: Boolean): Boolean = callInt("setDriverSeatHeating", if (on) 1 else 0)
     fun setPassengerSeatHeat(on: Boolean): Boolean = callInt("setPassegerSeatHeating", if (on) 1 else 0)
 
+    fun setDual(on: Boolean): Boolean = callBool("setDual", on)
+
+    fun nudgeLeftTemperature(delta: Double): Boolean = nudgeZone("getLeftAreaTemperature", "setLeftAreaTemperature", delta)
+
+    fun nudgeRightTemperature(delta: Double): Boolean = nudgeZone("getRightAreaTemperature", "setRightAreaTemperature", delta)
+
+    fun setLoopMode(mode: Int): Boolean = callInt("setLoopMode", mode)
+
+    fun toggleLoopMode(): Boolean {
+        val current = (invoke(invoke(reader.hvacHandle(), "getHvacState"), "getLoopMode") as? Number)?.toInt()
+        return setLoopMode(Cs11ClimateMap.nextLoopMode(current))
+    }
+
+    fun setBlowingMode(mode: Int): Boolean = callInt("setBlowingMode", mode)
+
+    fun cycleBlowingMode(): Boolean {
+        val current = (invoke(invoke(reader.hvacHandle(), "getHvacState"), "getBlowingMode") as? Number)?.toInt()
+        return setBlowingMode(Cs11ClimateMap.nextBlowingMode(current))
+    }
+
+    fun setAutoAc(on: Boolean): Boolean =
+        callBool("setAirCoditionerAutoMode", on) ||
+            callBool("setAcAuto", on) ||
+            callInt("setAirCoditionerAutoMode", if (on) 2 else 0)
+
+    fun setAcMax(on: Boolean): Boolean = callBool("setAcMax", on)
+
+    fun setDriverSeatVentilation(on: Boolean): Boolean {
+        val level = Cs11ClimateMap.seatVentLevel(on)
+        return call("setSeatVentilation", Cs11ClimateMap.DRIVER_SEAT, level) ||
+            (on && call("setSeatVentilation", Cs11ClimateMap.DRIVER_SEAT, 2147483645.toInt()))
+    }
+
+    private fun nudgeZone(getter: String, setter: String, delta: Double): Boolean {
+        val state = invoke(reader.hvacHandle(), "getHvacState") ?: return false
+        val current = (invoke(state, getter) as? Number)?.toDouble() ?: return false
+        if (Cs11VehicleSnapshot.unavailableNumber(current)) return false
+        return call(setter, Cs11ClimateMap.nudgeTemperature(current, delta))
+    }
+
     private fun callBool(name: String, value: Boolean): Boolean = call(name, value)
     private fun callInt(name: String, value: Int): Boolean = call(name, value)
 

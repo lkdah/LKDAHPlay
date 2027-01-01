@@ -58,7 +58,10 @@ import com.shilapi.xcertplay.compat.systemService
 import com.shilapi.xcertplay.compat.systemServiceOrNull
 import com.shilapi.xcertplay.compat.hasPermissionCompat
 import com.shilapi.xcertplay.compat.WorkerThreads
+import com.shilapi.xcertplay.cs11.Cs11AppUpdate
 import com.shilapi.xcertplay.cs11.Cs11AvmWake
+import com.shilapi.xcertplay.cs11.Cs11CabinWatch
+import com.shilapi.xcertplay.cs11.Cs11ClimateMap
 import com.shilapi.xcertplay.cs11.Cs11ChassisControl
 import com.shilapi.xcertplay.cs11.Cs11HardKeys
 import com.shilapi.xcertplay.cs11.Cs11VehicleControl
@@ -73,8 +76,13 @@ class DiPlayActivity : ComponentActivity() {
     private var page = "home"
     private val vehicleReader by lazy { Cs11VehicleReader(this) }
     private val vehicleControl by lazy { Cs11VehicleControl(vehicleReader) }
+    private var updateStatusText: TextView? = null
+    private var updateStatus = "点检查更新后，会从 GitHub 读取新安装包。"
+    private var pendingUpdate: Cs11AppUpdate.Release? = null
+    private var updateBusy = false
     private var wheelStatusText: TextView? = null
     private var vehicleSourceText: TextView? = null
+    private var departureText: TextView? = null
     private val vehicleValueViews = linkedMapOf<String, TextView>()
     private val vehicleRefresh = object : Runnable {
         override fun run() {
@@ -291,6 +299,7 @@ class DiPlayActivity : ComponentActivity() {
             if (Cs11WheelKeys.consume(this, fake) { action -> runWheelAction(action) } && page == "tools") render()
         }
         handler.removeCallbacks(avmTick)
+        Cs11CabinWatch.start(this)
         handler.post(avmTick)
         consumeWheelAction(intent)
         if (!initialLaunch && !adbSwitchChangePending && !pausedForAdbSwitchChange &&
@@ -409,6 +418,7 @@ class DiPlayActivity : ComponentActivity() {
         val previousScrollY = (pendingScrollY ?: rootScroll?.scrollY)?.takeIf { renderedPage == page }
         status = null; connectButton = null; disconnectButton = null; lastRunning = null; carButtonCard = null
         vehicleSourceText = null
+        departureText = null
         vehicleValueViews.clear()
         if (page != "vehicle") stopVehicleWatch()
         adbSwitches.clear()
@@ -1476,6 +1486,19 @@ class DiPlayActivity : ComponentActivity() {
         }
         section(content, getString(R.string.about), R.drawable.ic_dp_about) { card ->
             card.addView(button(getString(R.string.about_diplay), false) { page = "about"; render() }, matchButton(0, 60))
+            card.addView(label("当前版本 ${version()}（${Cs11AppUpdate.currentVersionCode(this)}）", 14, MUTED).apply {
+                setPadding(0, dp(16), 0, dp(8))
+            })
+            updateStatusText = label(updateStatus, 14, MUTED)
+            card.addView(updateStatusText)
+            card.addView(button(if (updateBusy) "正在处理…" else "检查更新", false) { checkForUpdate() }.apply {
+                isEnabled = !updateBusy
+            }, matchButton(10, 60))
+            pendingUpdate?.let { release ->
+                card.addView(button("下载并安装 ${release.versionName}", true) { downloadAndInstall(release) }.apply {
+                    isEnabled = !updateBusy
+                }, matchButton(10, 60))
+            }
             // An explicit way out, here rather than on the separate about page: this row is the one the
             // driver reaches through 设置 → 关于 (owner correction, 2026-10-18). Without it the only way to
             // stop DiPlay is the car's task killer, and a background CarPlay session keeps the hotspot and
@@ -3069,6 +3092,73 @@ class DiPlayActivity : ComponentActivity() {
         return grid
     }
     private fun version() = packageManager.getPackageInfo(packageName, 0).versionName ?: "0.1.0-beta.1"
+
+    private fun checkForUpdate() {
+        if (updateBusy) return
+        updateBusy = true
+        pendingUpdate = null
+        updateStatus = "正在连接 GitHub…"
+        if (page == "settings") render()
+        WorkerThreads.start("lkdah-update-check") {
+            val result = runCatching { Cs11AppUpdate.check() }
+            handler.post {
+                updateBusy = false
+                if (isFinishing || isDestroyed) return@post
+                result.fold(
+                    onSuccess = { release ->
+                        val current = Cs11AppUpdate.currentVersionCode(this)
+                        if (release.versionCode > current) {
+                            pendingUpdate = release
+                            updateStatus = "发现新版本 ${release.versionName}。${release.notes}".trim()
+                        } else {
+                            pendingUpdate = null
+                            updateStatus = "已是最新版本。"
+                        }
+                    },
+                    onFailure = { error ->
+                        pendingUpdate = null
+                        updateStatus = error.message ?: "检查更新失败。请确认车机能上网。"
+                    },
+                )
+                if (page == "settings") render()
+            }
+        }
+    }
+
+    private fun downloadAndInstall(release: Cs11AppUpdate.Release) {
+        if (updateBusy) return
+        updateBusy = true
+        updateStatus = "正在下载 ${release.versionName}…"
+        if (page == "settings") render()
+        val app = applicationContext
+        WorkerThreads.start("lkdah-update-download") {
+            val result = runCatching {
+                Cs11AppUpdate.download(app, release) { percent ->
+                    handler.post {
+                        updateStatus = "正在下载 ${release.versionName}：$percent%"
+                        updateStatusText?.text = updateStatus
+                    }
+                }
+            }
+            handler.post {
+                updateBusy = false
+                if (isFinishing || isDestroyed) return@post
+                result.fold(
+                    onSuccess = { file ->
+                        updateStatus = "下载完成，请在系统安装界面确认。"
+                        runCatching { startActivity(Cs11AppUpdate.installIntent(file)) }
+                            .onFailure { error ->
+                                updateStatus = error.message ?: "打不开系统安装界面。请确认已允许安装未知来源应用。"
+                            }
+                    },
+                    onFailure = { error ->
+                        updateStatus = error.message ?: "下载失败。请确认车机能上网。"
+                    },
+                )
+                if (page == "settings") render()
+            }
+        }
+    }
     private fun languageSettings(content: LinearLayout) {
         section(content, getString(R.string.language_section_title), R.drawable.ic_dp_language) { card ->
             card.addView(label(getString(R.string.language_hint), 14, MUTED))
@@ -3177,7 +3267,7 @@ class DiPlayActivity : ComponentActivity() {
 
     private val avmTick = object : Runnable {
         override fun run() {
-            Cs11AvmWake.tick(this@DiPlayActivity)
+            if (page == "vehicle") departureText?.text = Cs11CabinWatch.lastDepartureReminder
             handler.postDelayed(this, 1_000)
         }
     }
@@ -3205,14 +3295,18 @@ class DiPlayActivity : ComponentActivity() {
         content.addView(vehicleSourceText)
         content.addView(climateControls())
         content.addView(View(this), LinearLayout.LayoutParams(1, dp(12)))
+        content.addView(departureCard())
+        content.addView(View(this), LinearLayout.LayoutParams(1, dp(12)))
         val card = card()
         listOf(
             "空调", "压缩机", "自动空调", "主驾温度", "副驾温度", "风量",
-            "前除霜最大", "后除霜", "主驾座椅加热", "副驾座椅加热", "内循环模式", "出风模式",
+            "前除霜最大", "后除霜", "主驾座椅加热", "副驾座椅加热", "分区空调",
+            "内循环模式", "出风模式", "AC MAX", "主驾座椅通风",
             "车速", "档位", "油量", "续航", "总里程", "小计里程", "距下次保养", "车外温度",
             "左前胎压", "右前胎压", "左后胎压", "右后胎压",
             "主驾车门", "副驾车门", "左后车门", "右后车门", "主驾车锁", "中控锁",
-            "主驾车窗位置", "副驾车窗位置",
+            "主驾车窗位置", "副驾车窗位置", "左后车窗位置", "右后车窗位置",
+            "天窗", "引擎盖", "后备箱", "油箱盖", "远光灯", "位置灯", "前雾灯", "后雾灯",
         ).forEach { key ->
             val line = row().apply { setPadding(0, dp(8), 0, dp(8)) }
             line.addView(label(key, 15, MUTED), LinearLayout.LayoutParams(0, -2, 1f))
@@ -3253,10 +3347,31 @@ class DiPlayActivity : ComponentActivity() {
             card.addView(line, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
         }
         rowOf("打开空调" to { vehicleControl.setPower(true) }, "关闭空调" to { vehicleControl.setPower(false) })
-        rowOf("温度 -" to { vehicleControl.nudgeTemperature(-0.5) }, "温度 +" to { vehicleControl.nudgeTemperature(0.5) })
+        rowOf("主驾温度 -" to { vehicleControl.nudgeLeftTemperature(-Cs11ClimateMap.TEMP_STEP) }, "主驾温度 +" to { vehicleControl.nudgeLeftTemperature(Cs11ClimateMap.TEMP_STEP) })
+        rowOf("副驾温度 -" to { vehicleControl.nudgeRightTemperature(-Cs11ClimateMap.TEMP_STEP) }, "副驾温度 +" to { vehicleControl.nudgeRightTemperature(Cs11ClimateMap.TEMP_STEP) })
+        rowOf("分区开" to { vehicleControl.setDual(true) }, "分区关" to { vehicleControl.setDual(false) })
         rowOf("风量 -" to { vehicleControl.nudgeFan(-1) }, "风量 +" to { vehicleControl.nudgeFan(1) })
+        rowOf("内循环" to { vehicleControl.setLoopMode(Cs11ClimateMap.LOOP_INTERNAL) }, "外循环" to { vehicleControl.setLoopMode(Cs11ClimateMap.LOOP_EXTERNAL) })
+        rowOf("吹面" to { vehicleControl.setBlowingMode(Cs11ClimateMap.BLOW_FACE) }, "吹脚" to { vehicleControl.setBlowingMode(Cs11ClimateMap.BLOW_LEG) })
+        rowOf("吹面脚" to { vehicleControl.setBlowingMode(Cs11ClimateMap.BLOW_FACE_LEG) }, "吹窗" to { vehicleControl.setBlowingMode(Cs11ClimateMap.BLOW_DEFROST) })
+        rowOf("自动空调开" to { vehicleControl.setAutoAc(true) }, "自动空调关" to { vehicleControl.setAutoAc(false) })
+        rowOf("AC MAX 开" to { vehicleControl.setAcMax(true) }, "AC MAX 关" to { vehicleControl.setAcMax(false) })
         rowOf("前除霜" to { vehicleControl.setFrontDefrostMax(true) }, "后除霜" to { vehicleControl.setRearDefrost(true) })
         rowOf("主驾加热" to { vehicleControl.setDriverSeatHeat(true) }, "副驾加热" to { vehicleControl.setPassengerSeatHeat(true) })
+        rowOf("主驾通风开" to { vehicleControl.setDriverSeatVentilation(true) }, "主驾通风关" to { vehicleControl.setDriverSeatVentilation(false) })
+        return card
+    }
+
+    private fun departureCard(): View {
+        val card = card()
+        card.addView(label("离车检查", 16, TEXT, true))
+        card.addView(label("P 档开门时读取车窗、天窗、引擎盖、后备箱、油箱盖、胎压和灯光。只提醒，不关窗、不锁车。", 12, MUTED).apply {
+            setPadding(0, dp(4), 0, dp(8))
+        })
+        departureText = label(Cs11CabinWatch.lastDepartureReminder, 14, TEXT).apply {
+            setPadding(0, dp(4), 0, 0)
+        }
+        card.addView(departureText)
         return card
     }
 
@@ -3307,7 +3422,7 @@ class DiPlayActivity : ComponentActivity() {
     private fun avmCard(): View {
         val card = card()
         card.addView(label("360 唤醒", 16, TEXT, true))
-        card.addView(label("最近一次：${Cs11AvmWake.lastReason}", 12, MUTED).apply { setPadding(0, dp(4), 0, dp(8)) })
+        card.addView(label("最近一次：${Cs11AvmWake.lastReason}。R 档、转向灯或近距离雷达结束后，会回到刚才的 CarPlay 或本应用界面。", 12, MUTED).apply { setPadding(0, dp(4), 0, dp(8)) })
         fun toggle(title: String, value: Boolean, set: (Boolean) -> Unit) {
             card.addView(label("$title：${if (value) "开" else "关"}", 14, ACCENT, true).apply {
                 setPadding(0, dp(8), 0, dp(4))

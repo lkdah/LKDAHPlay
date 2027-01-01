@@ -13,6 +13,10 @@ The public source tree does not include Apple accessory identity files. A source
 - Cluster cards use `com.ecarx.xui.adaptapi.diminteraction.DimInteraction`.
 - Media-center classes live in `/system/app/XSFMediaCenter.apk`.
 - This firmware has no `com.ecarx.xui.adaptapi.car.Car`. The vehicle page reads HVAC, tyre pressure, speed, fuel, mileage, doors and locks, and can try HVAC writes. Windows and locks stay read-only. The toolbox can remap steering-wheel keys inside this app.
+- While CarPlay is showing, a small overlay lists speed, gear, fuel, four tyre pressures, and door / low-tyre / low-fuel warnings.
+- 360 still wakes on R gear, turn signal, or close radar. When that reason ends, the previous CarPlay or LKDAHPlay screen comes back. The existing wake toggles stay.
+- Opening a door in P runs a read-only departure check for windows, sunroof, hood, trunk, fuel flap, tyre pressures, and lights that the car exposes.
+- The climate panel adds dual-zone temperatures, loop mode, blowing mode, auto AC, AC MAX, and driver seat ventilation. Third-party HVAC writes are still unverified on the car.
 
 ## Build
 
@@ -46,6 +50,17 @@ $env:DIPLAY_AUTH_ASSETS_DIR='C:\path\to\auth-assets'
 The CS11 accepts third-party APKs. Copy the APK to a FAT32 USB stick and install it on the head unit. Park the car before testing.
 
 Package name: `com.lkdah.lkdahplay`.
+
+## Online update
+
+After a build that includes the updater is on the car, later APKs can be uploaded to GitHub. On the head unit open **Settings → About → Check for update**. The car needs internet access, for example a phone hotspot.
+
+1. Increase `versionCode` in `mobile/build.gradle.kts`. The car compares this number.
+2. Build an APK named `LKDAHPlay.apk`, signed with the same key as the installed app.
+3. Create a GitHub Release whose tag is that `versionCode`, for example `3`, and upload the APK.
+4. If the tag is not a plain number, also upload `update.json` with `versionCode`, `versionName`, `apkUrl` and `notes`.
+
+The same JSON can live at `update/latest.json` on `main`. The app downloads only from GitHub and still asks the system installer to confirm.
 
 ## Credits
 

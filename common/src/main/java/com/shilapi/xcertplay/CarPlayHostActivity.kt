@@ -282,6 +282,10 @@ class CarPlayHostActivity : ComponentActivity() {
     private var picturePanel: View? = null
     private var picturePanelGeneration = 0
     private var cornerMaskOverlay: CarPlayCornerMaskOverlay? = null
+    private var driveOverlay: com.shilapi.xcertplay.cs11.Cs11DriveOverlay? = null
+    private val driveOverlayListener = com.shilapi.xcertplay.cs11.Cs11CabinWatch.OverlayListener { model, _ ->
+        driveOverlay?.bind(model)
+    }
     private var settingsMenu: View? = null
     /** Marks where the settings menu goes; the menu itself is built on first open. */
     private var settingsMenuAnchor: ViewGroup? = null
@@ -1019,6 +1023,8 @@ class CarPlayHostActivity : ComponentActivity() {
             intent.removeExtra("picture_controls")
             openPicturePanel()
         }
+        com.shilapi.xcertplay.cs11.Cs11CabinWatch.start(this)
+        com.shilapi.xcertplay.cs11.Cs11CabinWatch.attachOverlay(driveOverlayListener)
         val languagePreference = AppLocale.preference(this)
         if (languagePreference != languagePreferenceAtCreate) {
             languagePreferenceAtCreate = languagePreference
@@ -1182,6 +1188,7 @@ class CarPlayHostActivity : ComponentActivity() {
             sink?.detachVideoForSurfaceLoss(SCREEN_TYPE_MAIN, surface)
         }
         nightModeController.pause()
+        com.shilapi.xcertplay.cs11.Cs11CabinWatch.detachOverlay(driveOverlayListener)
         // The UI thread is shared with every other screen of the app; only CarPlay keeps the boost.
         runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_DEFAULT) }
         super.onPause()
@@ -1373,6 +1380,17 @@ class CarPlayHostActivity : ComponentActivity() {
                 FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.END).apply {
                     topMargin = dp(12)
                     rightMargin = dp(12)
+                },
+            )
+        }
+        // Small driving strip: speed, gear, fuel, tyres, door / low-tyre / low-fuel warnings.
+        // Wrap-content only, so it does not become a full-screen cover over the CarPlay surface.
+        driveOverlay = com.shilapi.xcertplay.cs11.Cs11DriveOverlay(this).also {
+            root.addView(
+                it,
+                FrameLayout.LayoutParams(-2, -2, Gravity.TOP or Gravity.START).apply {
+                    topMargin = dp(12)
+                    leftMargin = dp(12)
                 },
             )
         }

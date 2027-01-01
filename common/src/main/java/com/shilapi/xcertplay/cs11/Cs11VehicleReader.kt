@@ -53,8 +53,11 @@ internal class Cs11VehicleReader(context: Context) {
         rows += "后除霜" to Cs11VehicleSnapshot.onOff(invoke(state, "isRearDefrosting") as? Boolean)
         rows += "主驾座椅加热" to Cs11VehicleSnapshot.onOff(invoke(state, "isDriverSeatHeatingOn") as? Boolean)
         rows += "副驾座椅加热" to Cs11VehicleSnapshot.onOff(invoke(state, "isPassegerSeatHeatingOn") as? Boolean)
-        rows += "内循环模式" to numberOrDash(invoke(state, "getLoopMode"))
-        rows += "出风模式" to numberOrDash(invoke(state, "getBlowingMode"))
+        rows += "分区空调" to Cs11VehicleSnapshot.onOff(invoke(state, "isDualOn") as? Boolean)
+        rows += "内循环模式" to Cs11ClimateMap.loopLabel((invoke(state, "getLoopMode") as? Number)?.toInt())
+        rows += "出风模式" to Cs11ClimateMap.blowingLabel((invoke(state, "getBlowingMode") as? Number)?.toInt())
+        rows += "AC MAX" to Cs11VehicleSnapshot.onOff(invoke(state, "isAcMax") as? Boolean)
+        rows += "主驾座椅通风" to seatVentLabel(state)
 
         rows += "车速" to Cs11VehicleSnapshot.speedKmh(invoke(dashboard, "getVehicleSpeed") as? Number)
         rows += "档位" to Cs11VehicleSnapshot.gear(signalInt("GET_GearLvrIndcn"))
@@ -85,6 +88,16 @@ internal class Cs11VehicleReader(context: Context) {
         rows += "中控锁" to Cs11VehicleSnapshot.lock(signalInt("GET_LockgCenSts_LockSt"))
         rows += "主驾车窗位置" to numberOrDash(signalInt("GET_WinPosnStsAtDrvr"))
         rows += "副驾车窗位置" to numberOrDash(signalInt("GET_WinPosnStsAtPass"))
+        rows += "左后车窗位置" to numberOrDash(signalInt("GET_WinPosnStsAtDrvrRe"))
+        rows += "右后车窗位置" to numberOrDash(signalInt("GET_WinPosnStsAtPassRe"))
+        rows += "天窗" to numberOrDash(signalInt("GET_SunRoofPosnSts"))
+        rows += "引擎盖" to Cs11VehicleSnapshot.door(signalInt("GET_HoodSts"))
+        rows += "后备箱" to Cs11VehicleSnapshot.door(signalInt("GET_TrSts"))
+        rows += "油箱盖" to Cs11VehicleSnapshot.door(signalInt("GET_TankFlapSts"))
+        rows += "远光灯" to onOffSignal(signalInt("GET_BeamHiIndcn"))
+        rows += "位置灯" to onOffSignal(signalInt("GET_LiPosnIndcnDisp"))
+        rows += "前雾灯" to onOffSignal(signalInt("GET_FogIndcnFrnt"))
+        rows += "后雾灯" to onOffSignal(signalInt("GET_FogIndcnReDisp"))
         rows += "左前胎压" to Cs11VehicleSnapshot.tirePressure(signalDouble("GET_TirePAbsltValFrntle_TirepabsltVal1"))
         rows += "右前胎压" to Cs11VehicleSnapshot.tirePressure(signalDouble("GET_TirePAbsltValFrntRi_TirePAbsltVal1"))
         rows += "左后胎压" to Cs11VehicleSnapshot.tirePressure(signalDouble("GET_TirePAbsltValReLe_TirePAbsltVal1"))
@@ -160,6 +173,28 @@ internal class Cs11VehicleReader(context: Context) {
     private fun numberOrDash(value: Any?): String {
         val number = value as? Number ?: return "—"
         return if (Cs11VehicleSnapshot.unavailableNumber(number)) "—" else number.toString()
+    }
+
+    private fun onOffSignal(value: Int?): String = when {
+        value == null || Cs11VehicleSnapshot.unavailableNumber(value) -> "—"
+        value == 0 -> "关"
+        else -> "开"
+    }
+
+    private fun seatVentLabel(state: Any?): String {
+        val level = (invoke(state, "getSeatVentilationLevel", Cs11ClimateMap.DRIVER_SEAT) as? Number)?.toInt()
+        return when {
+            level == null || Cs11VehicleSnapshot.unavailableNumber(level) -> "—"
+            level == 0 -> "关"
+            else -> "开 $level"
+        }
+    }
+
+    private fun invoke(target: Any?, name: String, arg: Int): Any? {
+        if (target == null) return null
+        return runCatching {
+            target.javaClass.getMethod(name, Int::class.javaPrimitiveType).invoke(target, arg)
+        }.getOrNull()
     }
 
     private companion object {
