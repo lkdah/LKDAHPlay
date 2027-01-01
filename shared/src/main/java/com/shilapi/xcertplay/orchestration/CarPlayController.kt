@@ -7,9 +7,11 @@ import android.bluetooth.BluetoothHeadset
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothProfile
 import android.bluetooth.BluetoothSocket
+import android.content.BroadcastReceiver
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.ServiceConnection
 import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbDeviceConnection
@@ -1984,21 +1986,29 @@ class CarPlayController(
      *
      * A re-enumeration is not reliably observable from here: the online usbmuxd switches the phone
      * straight back to the CarPlay configuration, and the node often keeps its deviceName. Looking for
-     * "the old node left" therefore reports a false negative, so the wait is time-boxed and the caller
-     * continues with whatever the manager lists afterwards.
-     *
-     * 2026-11-11 实机回退：改成轮询 `UsbManager.deviceList` 等新 `deviceId` 之后，车机上切到配置 5
-     * 这一步之后再无输出，反复插拔都停在软插拔里。恢复成“等固定时间再查一次”，先保证能连上；
-     * R-2 的判据改进需要换一种不依赖反复 binder 查询的方式再做。
+     * "the old node left" or a new deviceId therefore reports a false negative on this car
+     * (2026-11-11 实机). The wait still never looks for a new deviceId. It polls until an Apple
+     * device is listed and [UsbSoftReplugWait.MIN_SETTLE_MILLIS] has passed, and never longer than
+     * the previous fixed budget.
      */
     private fun awaitReenumeratedDevice(settleMillis: Long): UsbDevice? {
-        if (!settleSleep(settleMillis)) return null
-        return runCatching {
-            requireUsbManager().deviceList.values.firstOrNull {
-                it.vendorId == IphoneUsbMatcher.APPLE_VENDOR_ID
+        val started = System.nanoTime()
+        var listed = listedAppleDevice()
+        while (true) {
+            val elapsed = ((System.nanoTime() - started) / 1_000_000L).coerceAtLeast(0)
+            if (com.shilapi.xcertplay.transport.UsbSoftReplugWait.finished(elapsed, settleMillis, listed != null)) {
+                return listed ?: listedAppleDevice()
             }
-        }.getOrNull()
+            if (!settleSleep(com.shilapi.xcertplay.transport.UsbSoftReplugWait.POLL_MILLIS)) return listed
+            listed = listedAppleDevice()
+        }
     }
+
+    private fun listedAppleDevice(): UsbDevice? = runCatching {
+        requireUsbManager().deviceList.values.firstOrNull {
+            it.vendorId == IphoneUsbMatcher.APPLE_VENDOR_ID
+        }
+    }.getOrNull()
 
     /**
      * [Thread.sleep] that never lets `InterruptedException` escape a pool task.
@@ -2279,17 +2289,14 @@ class CarPlayController(
                         // and the phone is not browsing this early anyway. Repeated announcements follow
                         // asynchronously while the phone brings its CarPlay stack up (docs/_digest/99).
                         announcer.announce(message, times = 2, gapMillis = 200L)
-                        Thread {
+                        WorkerThreads.startDaemon("mdns-repeat") {
                             runCatching {
                                 Thread.sleep(2_500L)
                                 announcer.announce(message, times = 1)
                                 Thread.sleep(2_500L)
                                 announcer.announce(message, times = 1)
                             }.onFailure { error -> debugLog("mdns: repeat announcement stopped: ${error.message}") }
-                        }.apply {
-                            isDaemon = true
-                            name = "mdns-repeat"
-                        }.start()
+                        }
                     }.onFailure { error -> debugLog("mdns: announcement failed: ${error.message}") }
 
                     // Answering the phone's queries is the other half of DNS-SD: the announcement alone was
@@ -2301,15 +2308,12 @@ class CarPlayController(
                         ),
                         ::debugLog,
                     )
-                    Thread {
+                    WorkerThreads.startDaemon("mdns-queries") {
                         // Stop when this controller closes: otherwise the responder keeps 5353 bound on a dead
                         // link and the next attempt fails to bind (observed 2026-10-20, errno 98).
                         runCatching { responder.run(advertised, stop = { closed }) }
                             .onFailure { error -> debugLog("mdns: query loop failed: ${error.message}") }
-                    }.apply {
-                        isDaemon = true
-                        name = "mdns-queries"
-                    }.start()
+                    }
                 }
                 true
             }
@@ -2653,21 +2657,40 @@ class CarPlayController(
             debugLog("wireless Bluetooth enable request was refused")
             return false
         }
-        val deadline = System.nanoTime() + BLUETOOTH_ENABLE_TIMEOUT_MILLIS * 1_000_000L
-        while (System.nanoTime() < deadline) {
-            if (adapter.isEnabled) {
-                debugLog("wireless Bluetooth enabled")
-                return true
-            }
-            if (closed) return false
-            try {
-                Thread.sleep(250L)
-            } catch (_: InterruptedException) {
-                Thread.currentThread().interrupt()
-                return false
+        val enabled = CountDownLatch(1)
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context, intent: Intent) {
+                if (intent.action != BluetoothAdapter.ACTION_STATE_CHANGED) return
+                if (intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, BluetoothAdapter.ERROR) ==
+                    BluetoothAdapter.STATE_ON
+                ) {
+                    enabled.countDown()
+                }
             }
         }
-        return adapter.isEnabled
+        runCatching {
+            appContext.registerReceiver(receiver, IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED))
+        }
+        try {
+            val deadline = System.nanoTime() + BLUETOOTH_ENABLE_TIMEOUT_MILLIS * 1_000_000L
+            while (System.nanoTime() < deadline) {
+                if (adapter.isEnabled) {
+                    debugLog("wireless Bluetooth enabled")
+                    return true
+                }
+                if (closed) return false
+                val remaining = ((deadline - System.nanoTime()) / 1_000_000L).coerceAtLeast(1L)
+                try {
+                    enabled.await(minOf(250L, remaining), TimeUnit.MILLISECONDS)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    return false
+                }
+            }
+            return adapter.isEnabled
+        } finally {
+            runCatching { appContext.unregisterReceiver(receiver) }
+        }
     }
 
     private fun selectWirelessBluetoothDevice(adapter: BluetoothAdapter): BluetoothDevice {

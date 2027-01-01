@@ -16,6 +16,7 @@ internal class Cs11DriveOverlay(context: Context) : LinearLayout(context) {
     private val fuelView: TextView
     private val tireView: TextView
     private val warningView: TextView
+    private var lastModel: Cs11DriveOverlayModel? = null
 
     init {
         orientation = VERTICAL
@@ -49,6 +50,8 @@ internal class Cs11DriveOverlay(context: Context) : LinearLayout(context) {
     }
 
     fun bind(model: Cs11DriveOverlayModel) {
+        if (model == lastModel) return
+        lastModel = model
         speedView.text = model.speedLine
         fuelView.text = model.fuelLine
         fuelView.setTextColor(if (model.fuelLow) Color.rgb(255, 196, 72) else Color.WHITE)

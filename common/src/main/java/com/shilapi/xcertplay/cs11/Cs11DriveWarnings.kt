@@ -76,6 +76,6 @@ internal object Cs11DriveWarnings {
 
     private fun compactTire(value: Double?): String {
         if (value == null || Cs11VehicleSnapshot.unavailableNumber(value) || value <= 0.0) return "—"
-        return String.format("%.0f", value)
+        return (value + 0.5).toInt().toString()
     }
 }

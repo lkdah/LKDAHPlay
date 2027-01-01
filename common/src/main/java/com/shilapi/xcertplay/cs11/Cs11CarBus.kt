@@ -2,10 +2,12 @@ package com.shilapi.xcertplay.cs11
 
 import android.os.IBinder
 import android.util.Log
+import java.lang.reflect.Method
 
 /** Shared binder access to the CS11 `carsignal` service found on firmware 19.01.12. */
 internal object Cs11CarBus {
     @Volatile private var signals: Any? = null
+    private val getters = HashMap<String, Method>()
 
     fun manager(): Any? {
         signals?.let { return it }
@@ -34,7 +36,16 @@ internal object Cs11CarBus {
 
     private fun invoke(name: String): Any? {
         val target = manager() ?: return null
-        return runCatching { target.javaClass.getMethod(name).invoke(target) }.getOrNull()
+        return runCatching { getter(target, name).invoke(target) }.getOrNull()
+    }
+
+    private fun getter(target: Any, name: String): Method {
+        synchronized(getters) {
+            getters[name]?.let { return it }
+            val method = target.javaClass.getMethod(name)
+            getters[name] = method
+            return method
+        }
     }
 
     private fun bind(): Any? = runCatching {
