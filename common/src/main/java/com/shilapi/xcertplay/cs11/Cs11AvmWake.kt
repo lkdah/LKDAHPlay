@@ -1,9 +1,13 @@
 package com.shilapi.xcertplay.cs11
 
+import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.os.IBinder
 import android.util.Log
+import com.shilapi.xcertplay.CarPlayHostActivity
+import com.shilapi.xcertplay.DiPlayActivity
+import com.shilapi.xcertplay.DiPlayScreenState
 
 /**
  * 360 wake rules copied from the HY toolbox feature list: turn signal, close radar, R gear.
@@ -11,32 +15,49 @@ import android.util.Log
  * The car exposes `avm_service` / `com.ecarx.IAvmService`, but the probe catalog did not include
  * that interface. This class binds the service, logs its methods, and tries the common start/show
  * names. If none work it opens the factory 360 test activity when that package is present.
+ *
+ * When a sensor wake ends, [tick] hides 360 if a stop method exists and brings back the previous
+ * CarPlay or LKDAHPlay screen. Manual opens stay until the driver leaves them.
  */
 internal object Cs11AvmWake {
     @Volatile var turnEnabled = true
     @Volatile var radarEnabled = true
     @Volatile var reverseEnabled = true
     @Volatile var lastReason = "尚未触发"
+    @Volatile private var latched = false
+    @Volatile private var lastWakeReason: String? = null
+    @Volatile private var returnToCarPlay = false
 
     fun tick(context: Context): String? {
-        val gear = currentGear()
-        val indicator = currentIndicator()
-        val radar = currentRadar()
-        val reason = when {
-            reverseEnabled && gear == 1 -> "R 档"
-            turnEnabled && indicator != 0 -> "转向灯"
-            radarEnabled && radar in 1..40 -> "雷达 ${radar}cm"
-            else -> null
-        } ?: return null
-        if (reason == lastReason) return null
-        lastReason = reason
-        open(context, reason)
-        return reason
+        val reason = Cs11AvmReturn.wakeReason(
+            gear = currentGear(),
+            indicator = currentIndicator(),
+            radarCm = currentRadar(),
+            reverseEnabled = reverseEnabled,
+            turnEnabled = turnEnabled,
+            radarEnabled = radarEnabled,
+        )
+        val decision = Cs11AvmReturn.decide(latched, lastWakeReason, reason)
+        latched = decision.latched
+        if (decision.shouldWake && decision.wakeReason != null) {
+            lastWakeReason = decision.wakeReason
+            lastReason = decision.wakeReason
+            rememberReturnTarget(context)
+            open(context, decision.wakeReason)
+            return decision.wakeReason
+        }
+        if (decision.shouldReturn) {
+            lastWakeReason = null
+            lastReason = "已返回"
+            closeAndReturn(context)
+            return lastReason
+        }
+        return null
     }
 
     fun open(context: Context, reason: String): Boolean {
         lastReason = reason
-        if (invokeAvm()) return true
+        if (invokeAvm(start = true)) return true
         val launch = context.packageManager.getLaunchIntentForPackage("ecarx.pac")
             ?: Intent().setClassName("ecarx.factorymode", "ecarx.factorymode.camera360.Act360Test")
         return runCatching {
@@ -48,6 +69,24 @@ internal object Cs11AvmWake {
 
     fun resetLatch() {
         lastReason = "尚未触发"
+        latched = false
+        lastWakeReason = null
+    }
+
+    private fun rememberReturnTarget(context: Context) {
+        returnToCarPlay = DiPlayScreenState.carPlayHostVisible || context is CarPlayHostActivity
+    }
+
+    private fun closeAndReturn(context: Context) {
+        invokeAvm(start = false)
+        val target = if (returnToCarPlay) CarPlayHostActivity::class.java else DiPlayActivity::class.java
+        val launch = Intent(context, target).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        if (context is Activity) {
+            runCatching { context.startActivity(launch) }
+        } else {
+            runCatching { context.applicationContext.startActivity(launch) }
+        }
+        Log.i(TAG, "360 return to ${target.simpleName}")
     }
 
     private fun currentGear(): Int =
@@ -66,7 +105,7 @@ internal object Cs11AvmWake {
         ).mapNotNull { Cs11CarBus.getInt(it) }.filter { it > 0 }.minOrNull() ?: 0
     }
 
-    private fun invokeAvm(): Boolean = runCatching {
+    private fun invokeAvm(start: Boolean): Boolean = runCatching {
         val binder = Class.forName("android.os.ServiceManager")
             .getMethod("getService", String::class.java)
             .invoke(null, "avm_service") as? IBinder ?: return false
@@ -74,12 +113,17 @@ internal object Cs11AvmWake {
         val service = stub.getMethod("asInterface", IBinder::class.java).invoke(null, binder) ?: return false
         val names = service.javaClass.methods.map { it.name }.distinct().sorted()
         Log.i(TAG, "avm methods=$names")
-        val start = service.javaClass.methods.firstOrNull {
+        val method = service.javaClass.methods.firstOrNull {
             it.parameterTypes.isEmpty() && it.name.lowercase().let { n ->
-                n.contains("start") || n.contains("show") || n.contains("open") || n.contains("enter")
+                if (start) {
+                    n.contains("start") || n.contains("show") || n.contains("open") || n.contains("enter")
+                } else {
+                    n.contains("stop") || n.contains("hide") || n.contains("close") ||
+                        n.contains("exit") || n.contains("leave")
+                }
             }
         } ?: return false
-        start.invoke(service)
+        method.invoke(service)
         true
     }.getOrDefault(false)
 

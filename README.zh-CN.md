@@ -13,6 +13,10 @@ LKDAHPlay 是给 2019 款领克 03 CS11 车机用的 CarPlay 接收端。
 - 仪表卡片走 `com.ecarx.xui.adaptapi.diminteraction.DimInteraction`。
 - 媒体中心类在 `/system/app/XSFMediaCenter.apk`。
 - 这套固件没有 `com.ecarx.xui.adaptapi.car.Car`。工具箱在本应用内提供按键改写、360 唤醒、驾驶模式、ESC 和转向力。车况和控车只走车上的真实接口。
+- CarPlay 画面上有一块小的行驶浮层，显示车速、档位、油量、四轮胎压，以及开门、低胎压、低油量提醒。
+- 360 在 R 档、转向灯或近距离雷达触发后，条件结束会回到刚才的 CarPlay 或本应用界面。工具箱里原有的唤醒开关还在。
+- P 档开门时会做离车检查：车窗、天窗、引擎盖、后备箱、油箱盖、胎压和能读到的灯光。只提醒，不写车窗或门锁。
+- 空调页增加了分区温度、内外循环、出风模式、自动空调、AC MAX 和主驾座椅通风。第三方写入尚未在车上确认。
 
 ## 构建
 
@@ -46,6 +50,28 @@ $env:DIPLAY_AUTH_ASSETS_DIR='C:\path\to\auth-assets'
 CS11 可以安装第三方 APK。把安装包拷到 FAT32 格式的 U 盘，在车机上安装。测试时请停车。
 
 包名：`com.lkdah.lkdahplay`。
+
+## 在线更新
+
+第一次装上带在线更新的版本后，以后可以在 GitHub 上传新安装包，再到车机 **设置 → 关于 → 检查更新**。车机需要能上网，例如连手机热点。
+
+推荐做法：
+
+1. 把 `mobile/build.gradle.kts` 里的 `versionCode` 加 1。车上用这个数字判断新旧。
+2. 打出 APK，文件名用 `LKDAHPlay.apk`。签名必须和车上已装的包相同。
+3. 打开仓库 [Releases](https://github.com/lkdah/LKDAHPlay/releases)，新建 Release。标签写成新的 `versionCode`，例如 `3`。
+4. 上传 `LKDAHPlay.apk`。如果标签不是纯数字，再上传一份 `update.json`：
+
+```json
+{
+  "versionCode": 3,
+  "versionName": "0.1.2-cs11",
+  "apkUrl": "https://github.com/lkdah/LKDAHPlay/releases/download/3/LKDAHPlay.apk",
+  "notes": "这次改了什么"
+}
+```
+
+也可以不建 Release，只把同样内容的 `update/latest.json` 提交到 `main`，并把 APK 放到 GitHub Release 或其它 GitHub 下载地址。应用只从 GitHub 下载，下载后仍要在系统安装界面确认。
 
 ## 来源
 

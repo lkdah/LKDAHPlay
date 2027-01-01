@@ -20,8 +20,8 @@ android {
         applicationId = "com.lkdah.lkdahplay"
         minSdk = 19
         targetSdk = 19
-        versionCode = 1
-        versionName = "0.1.0-cs11"
+        versionCode = 2
+        versionName = "0.1.1-cs11"
         multiDexEnabled = true
         // CS11 only: the head unit is 32-bit armv7 and the bundled libopus ships armeabi-v7a.
         ndk { abiFilters += "armeabi-v7a" }
