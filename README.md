@@ -12,7 +12,7 @@ The public source tree does not include Apple accessory identity files. A source
 - Steering-wheel media keys arrive as `KEYCODE_MEDIA_PLAY_PAUSE`, `KEYCODE_MEDIA_PREVIOUS` and `KEYCODE_MEDIA_NEXT`.
 - Cluster cards use `com.ecarx.xui.adaptapi.diminteraction.DimInteraction`.
 - Media-center classes live in `/system/app/XSFMediaCenter.apk`.
-- This firmware has no `com.ecarx.xui.adaptapi.car.Car`. Vehicle control is out of scope for this CarPlay port.
+- This firmware has no `com.ecarx.xui.adaptapi.car.Car`. The vehicle page reads HVAC, tyre pressure, speed, fuel, mileage, doors and locks, and can try HVAC writes. Windows and locks stay read-only. The toolbox can remap steering-wheel keys inside this app.
 
 ## Build
 

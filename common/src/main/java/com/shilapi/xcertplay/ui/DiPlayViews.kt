@@ -19,7 +19,7 @@ import kotlin.math.min
  * both views only invalidate when a colour or a value actually changes.
  */
 
-enum class Glyph { PHONE, WIFI, USB, HOME, SLIDERS, PULSE, CLOSE }
+enum class Glyph { PHONE, WIFI, USB, HOME, SLIDERS, PULSE, CAR, CLOSE }
 
 /** One 24-grid pictogram drawn with strokes, sized by the view and coloured by [color]. */
 class GlyphView @JvmOverloads constructor(
@@ -110,6 +110,16 @@ class GlyphView @JvmOverloads constructor(
                 pulse.lineTo(cx + s * 0.15f, cy)
                 pulse.lineTo(cx + s * 0.40f, cy)
                 canvas.drawPath(pulse, stroke)
+            }
+
+            Glyph.CAR -> {
+                rect.set(cx - s * 0.36f, cy - s * 0.08f, cx + s * 0.36f, cy + s * 0.18f)
+                canvas.drawRoundRect(rect, s * 0.08f, s * 0.08f, stroke)
+                canvas.drawLine(cx - s * 0.22f, cy - s * 0.08f, cx - s * 0.12f, cy - s * 0.28f, stroke)
+                canvas.drawLine(cx - s * 0.12f, cy - s * 0.28f, cx + s * 0.16f, cy - s * 0.28f, stroke)
+                canvas.drawLine(cx + s * 0.16f, cy - s * 0.28f, cx + s * 0.26f, cy - s * 0.08f, stroke)
+                canvas.drawCircle(cx - s * 0.20f, cy + s * 0.22f, s * 0.08f, stroke)
+                canvas.drawCircle(cx + s * 0.20f, cy + s * 0.22f, s * 0.08f, stroke)
             }
 
             Glyph.CLOSE -> {

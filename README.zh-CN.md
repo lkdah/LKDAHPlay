@@ -12,7 +12,7 @@ LKDAHPlay 是给 2019 款领克 03 CS11 车机用的 CarPlay 接收端。
 - 方向盘媒体键是 `KEYCODE_MEDIA_PLAY_PAUSE`、`KEYCODE_MEDIA_PREVIOUS`、`KEYCODE_MEDIA_NEXT`。
 - 仪表卡片走 `com.ecarx.xui.adaptapi.diminteraction.DimInteraction`。
 - 媒体中心类在 `/system/app/XSFMediaCenter.apk`。
-- 这套固件没有 `com.ecarx.xui.adaptapi.car.Car`。本仓库这一步只做 CarPlay，不包含空调、车窗等控车写入。
+- 这套固件没有 `com.ecarx.xui.adaptapi.car.Car`。工具箱在本应用内提供按键改写、360 唤醒、驾驶模式、ESC 和转向力。车况和控车只走车上的真实接口。
 
 ## 构建
 

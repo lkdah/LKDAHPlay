@@ -16,7 +16,21 @@ class MediaButtonReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         if (intent.action != Intent.ACTION_MEDIA_BUTTON) return
         val event = intent.getParcelableExtra(Intent.EXTRA_KEY_EVENT) as? KeyEvent ?: return
-        val consumed = CarPlayMediaKeys.onLegacyMediaKeyEvent(event)
+        val remapped = com.shilapi.xcertplay.cs11.Cs11WheelKeys.consume(context, event) { action ->
+            val launch = Intent(context, DiPlayActivity::class.java).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                putExtra("page", when (action) {
+                    com.shilapi.xcertplay.cs11.Cs11WheelKeys.ACTION_VEHICLE -> "vehicle"
+                    com.shilapi.xcertplay.cs11.Cs11WheelKeys.ACTION_TOOLS -> "tools"
+                    else -> "home"
+                })
+                putExtra("wheel_action", action)
+            }
+            if (action != com.shilapi.xcertplay.cs11.Cs11WheelKeys.ACTION_MEDIA) {
+                runCatching { context.startActivity(launch) }
+            }
+        }
+        val consumed = remapped || CarPlayMediaKeys.onLegacyMediaKeyEvent(event)
         // Stop the car's own receiver from acting on a key CarPlay already used. Only an ordered
         // broadcast can be aborted; on a normal one this is a no-op (EasyPlay does the same).
         if (consumed && isOrderedBroadcast) runCatching { abortBroadcast() }

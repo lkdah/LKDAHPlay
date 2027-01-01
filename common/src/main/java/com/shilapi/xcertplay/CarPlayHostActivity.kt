@@ -1112,6 +1112,28 @@ class CarPlayHostActivity : ComponentActivity() {
 
     // Hardware navigation belongs to the iPhone-rendered CarPlay UI, not Android View focus.
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (com.shilapi.xcertplay.cs11.Cs11WheelKeys.consume(this, event) { action ->
+                if (action != com.shilapi.xcertplay.cs11.Cs11WheelKeys.ACTION_MEDIA &&
+                    action != "learned"
+                ) {
+                    startActivity(
+                        Intent(this, DiPlayActivity::class.java)
+                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                            .putExtra(
+                                "page",
+                                when (action) {
+                                    com.shilapi.xcertplay.cs11.Cs11WheelKeys.ACTION_VEHICLE -> "vehicle"
+                                    com.shilapi.xcertplay.cs11.Cs11WheelKeys.ACTION_TOOLS -> "tools"
+                                    else -> "home"
+                                },
+                            )
+                            .putExtra("wheel_action", action),
+                    )
+                }
+            }
+        ) {
+            return true
+        }
         if (!menuOpen && AndroidTvInputMode.shouldUseKnobAsPrimaryInput(this) &&
             CarPlayRemoteKeys.dispatch(event, controller)) {
             if (event.repeatCount == 0) {

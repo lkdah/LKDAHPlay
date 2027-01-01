@@ -57,11 +57,32 @@ import kotlin.math.roundToInt
 import com.shilapi.xcertplay.compat.systemService
 import com.shilapi.xcertplay.compat.systemServiceOrNull
 import com.shilapi.xcertplay.compat.hasPermissionCompat
+import com.shilapi.xcertplay.compat.WorkerThreads
+import com.shilapi.xcertplay.cs11.Cs11AvmWake
+import com.shilapi.xcertplay.cs11.Cs11ChassisControl
+import com.shilapi.xcertplay.cs11.Cs11HardKeys
+import com.shilapi.xcertplay.cs11.Cs11VehicleControl
+import com.shilapi.xcertplay.cs11.Cs11VehicleReader
+import com.shilapi.xcertplay.cs11.Cs11VehicleSnapshot
+import com.shilapi.xcertplay.cs11.Cs11WheelKeys
+import android.view.KeyEvent
 
 /** DiAuto's visual language, with a connection flow for an independent CarPlay receiver. */
 class DiPlayActivity : ComponentActivity() {
     private val handler = Handler(Looper.getMainLooper())
     private var page = "home"
+    private val vehicleReader by lazy { Cs11VehicleReader(this) }
+    private val vehicleControl by lazy { Cs11VehicleControl(vehicleReader) }
+    private var wheelStatusText: TextView? = null
+    private var vehicleSourceText: TextView? = null
+    private val vehicleValueViews = linkedMapOf<String, TextView>()
+    private val vehicleRefresh = object : Runnable {
+        override fun run() {
+            if (page != "vehicle") return
+            refreshVehiclePage()
+            handler.postDelayed(this, 2_000)
+        }
+    }
 
     /** 0 = wireless page, 1 = wired page. The two are separate pages, not a control on one page. */
     private var connectionMode = 0
@@ -207,6 +228,7 @@ class DiPlayActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent); setIntent(intent)
         page = intent.getStringExtra("page") ?: "home"; render()
+        consumeWheelAction(intent)
         handleWirelessRecovery()
         if (consumeBluetoothAutoConnectIntent(intent)) {
             if (initialLaunch) { initialLaunch = false; startCarHotspotOnLaunch() }
@@ -263,6 +285,14 @@ class DiPlayActivity : ComponentActivity() {
         // the CarPlay screen is not that case: a full render there rebuilt the page the instant a connect
         // started, which read as the whole screen being re-launched (owner report, 2026-10-29). The
         // settings page still rebuilds, because its switches can be changed from the CarPlay overlay too.
+        if (page == "vehicle") startVehicleWatch()
+        Cs11HardKeys.start(this) { code ->
+            val fake = KeyEvent(KeyEvent.ACTION_DOWN, code)
+            if (Cs11WheelKeys.consume(this, fake) { action -> runWheelAction(action) } && page == "tools") render()
+        }
+        handler.removeCallbacks(avmTick)
+        handler.post(avmTick)
+        consumeWheelAction(intent)
         if (!initialLaunch && !adbSwitchChangePending && !pausedForAdbSwitchChange &&
             (page == "home" || page == "settings" || page == "connection")) {
             if (leftForSystemSettings || page == "settings") {
@@ -339,11 +369,15 @@ class DiPlayActivity : ComponentActivity() {
     override fun onPause() {
         pausedForAdbSwitchChange = adbSwitchChangePending
         handler.removeCallbacks(tick)
+        stopVehicleWatch()
+        Cs11HardKeys.stop()
+        handler.removeCallbacks(avmTick)
         super.onPause()
     }
 
     override fun onDestroy() {
         cancelUsbPermissionSetup()
+        stopVehicleWatch()
         super.onDestroy()
     }
 
@@ -374,6 +408,9 @@ class DiPlayActivity : ComponentActivity() {
         // A restore still waiting for layout keeps its target: the old page was never laid out.
         val previousScrollY = (pendingScrollY ?: rootScroll?.scrollY)?.takeIf { renderedPage == page }
         status = null; connectButton = null; disconnectButton = null; lastRunning = null; carButtonCard = null
+        vehicleSourceText = null
+        vehicleValueViews.clear()
+        if (page != "vehicle") stopVehicleWatch()
         adbSwitches.clear()
         adbStatus = null
         headerStatusText = null; headerStatusDot = null
@@ -391,6 +428,8 @@ class DiPlayActivity : ComponentActivity() {
             "settings" -> settingsPage(body)
             "connection" -> body.addView(scrollPage { connectionSetup(it) }, ViewGroup.LayoutParams(-1, -1))
             "about" -> body.addView(scrollPage { about(it) }, ViewGroup.LayoutParams(-1, -1))
+            "vehicle" -> body.addView(scrollPage { vehiclePage(it) }, ViewGroup.LayoutParams(-1, -1))
+            "tools" -> body.addView(scrollPage { toolsPage(it) }, ViewGroup.LayoutParams(-1, -1))
             else -> buildHome(body)
         }
         root.addView(buildBottomBar(), LinearLayout.LayoutParams(-1, dp(62)))
@@ -399,6 +438,7 @@ class DiPlayActivity : ComponentActivity() {
         renderedPage = page
         lastRenderedNight = resolvedNight
         refreshStatus()
+        if (page == "vehicle") startVehicleWatch()
         pendingScrollY = previousScrollY
         previousScrollY?.let { y ->
             rootScroll?.doOnLayout { scroll ->
@@ -542,13 +582,15 @@ class DiPlayActivity : ComponentActivity() {
         val bar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         val items = listOf(
             Triple(Glyph.HOME, "首页", "home"),
+            Triple(Glyph.CAR, "车况", "vehicle"),
+            Triple(Glyph.PULSE, "工具", "tools"),
             Triple(Glyph.SLIDERS, "设置", "settings"),
-            Triple(Glyph.PULSE, "诊断", "diagnostics"),
         )
         val activeIndex = when {
-            page == "settings" && settingsCategoryIndex == 4 -> 2
             page == "home" -> 0
-            else -> 1
+            page == "vehicle" -> 1
+            page == "tools" -> 2
+            else -> 3
         }
         items.forEachIndexed { index, (glyph, title, target) ->
             val active = index == activeIndex
@@ -557,6 +599,14 @@ class DiPlayActivity : ComponentActivity() {
                 gravity = Gravity.CENTER
                 isClickable = true
                 setOnClickListener { navigate(target) }
+                setOnTouchListener { view, event ->
+                    when (event.action) {
+                        android.view.MotionEvent.ACTION_DOWN -> view.animate().scaleX(0.94f).scaleY(0.94f).setDuration(80).start()
+                        android.view.MotionEvent.ACTION_UP, android.view.MotionEvent.ACTION_CANCEL ->
+                            view.animate().scaleX(1f).scaleY(1f).setDuration(80).start()
+                    }
+                    false
+                }
             }
             cell.addView(
                 GlyphView(this, glyph).apply { color = if (active) ACCENT else MUTED },
@@ -575,6 +625,8 @@ class DiPlayActivity : ComponentActivity() {
     private fun navigate(target: String) {
         when (target) {
             "home" -> { page = "home"; settingsDetail = null }
+            "vehicle" -> { page = "vehicle"; settingsDetail = null }
+            "tools" -> { page = "tools"; settingsDetail = null }
             "diagnostics" -> { page = "settings"; settingsDetail = null; settingsCategoryIndex = 4 }
             else -> { page = "settings"; settingsDetail = null; settingsCategoryIndex = 0 }
         }
@@ -678,6 +730,8 @@ class DiPlayActivity : ComponentActivity() {
         // takes the rest of the height, so every gap between cards stays at 12 dp and the card bottoms line
         // up with the gauge card.
         column.addView(buildActionCard(), LinearLayout.LayoutParams(-1, -2))
+        column.addView(View(this), LinearLayout.LayoutParams(1, dp(12)))
+        column.addView(buildShortcutRow(), LinearLayout.LayoutParams(-1, -2))
         column.addView(View(this), LinearLayout.LayoutParams(1, dp(12)))
         column.addView(buildInfoCard(), LinearLayout.LayoutParams(-1, -2))
         column.addView(View(this), LinearLayout.LayoutParams(1, dp(12)))
@@ -3080,6 +3134,255 @@ class DiPlayActivity : ComponentActivity() {
      * while the overlay was fixed separately: two implementations of "a card", so a change to one never
      * reached the other (docs/_digest/84).
      */
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (Cs11WheelKeys.consume(this, event) { action -> runWheelAction(action) }) {
+            if (page == "tools") render()
+            return true
+        }
+        return super.dispatchKeyEvent(event)
+    }
+
+    private fun runWheelAction(action: String) {
+        when (action) {
+            "learned" -> wheelStatusText?.text = "已记下 ${Cs11WheelKeys.label(Cs11WheelKeys.lastLearnedCode ?: 0)}"
+            Cs11WheelKeys.ACTION_VEHICLE -> navigate("vehicle")
+            Cs11WheelKeys.ACTION_TOOLS -> navigate("tools")
+            Cs11WheelKeys.ACTION_HOME -> navigate("home")
+            Cs11WheelKeys.ACTION_CARPLAY -> if (CarPlayBackgroundSession.hasSession()) openProjection() else navigate("home")
+            Cs11WheelKeys.ACTION_BACK -> onBackPressedDispatcher.onBackPressed()
+            Cs11WheelKeys.ACTION_AVM -> Cs11AvmWake.open(this, "方向盘按键")
+            Cs11WheelKeys.ACTION_COMFORT -> applyDriveMode(1, "舒适模式")
+            Cs11WheelKeys.ACTION_ECO -> applyDriveMode(2, "经济模式")
+            Cs11WheelKeys.ACTION_SPORT -> applyDriveMode(3, "运动模式")
+            Cs11WheelKeys.ACTION_ESC_ON -> applyChassis("ESC 运动开") { Cs11ChassisControl.setEscSport(true) }
+            Cs11WheelKeys.ACTION_ESC_OFF -> applyChassis("ESC 运动关") { Cs11ChassisControl.setEscSport(false) }
+            Cs11WheelKeys.ACTION_STEER_LIGHT -> applyChassis("转向轻") { Cs11ChassisControl.setSteerLevel(1) }
+            Cs11WheelKeys.ACTION_STEER_MID -> applyChassis("转向中") { Cs11ChassisControl.setSteerLevel(2) }
+            Cs11WheelKeys.ACTION_STEER_HEAVY -> applyChassis("转向重") { Cs11ChassisControl.setSteerLevel(3) }
+        }
+    }
+
+    private fun applyDriveMode(mode: Int, title: String) = applyChassis(title) { Cs11ChassisControl.setDriveMode(mode) }
+
+    private fun applyChassis(title: String, write: () -> Boolean) {
+        val ok = write()
+        android.widget.Toast.makeText(this, if (ok) "已切换：$title" else "未切换：$title，需 P 档且静止", android.widget.Toast.LENGTH_SHORT).show()
+    }
+
+    private fun consumeWheelAction(intent: Intent?) {
+        val action = intent?.getStringExtra("wheel_action") ?: return
+        intent.removeExtra("wheel_action")
+        runWheelAction(action)
+    }
+
+    private val avmTick = object : Runnable {
+        override fun run() {
+            Cs11AvmWake.tick(this@DiPlayActivity)
+            handler.postDelayed(this, 1_000)
+        }
+    }
+
+    private fun buildShortcutRow(): View {
+        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        listOf("车况" to "vehicle", "空调" to "vehicle", "工具箱" to "tools").forEachIndexed { index, (title, target) ->
+            val chip = label(title, 14, ACCENT, true).apply {
+                gravity = Gravity.CENTER
+                setPadding(dp(10), dp(12), dp(10), dp(12))
+                background = roundedR(ACCENT_SOFT, 14)
+                isClickable = true
+                setOnClickListener { navigate(target) }
+            }
+            row.addView(chip, LinearLayout.LayoutParams(0, -2, 1f).apply { if (index > 0) leftMargin = dp(8) })
+        }
+        return row
+    }
+
+    private fun vehiclePage(content: LinearLayout) {
+        content.addView(label("车况与空调", 22, TEXT, true))
+        vehicleSourceText = label("正在读取这台 CS11 的车况。", 13, MUTED).apply {
+            setPadding(0, dp(6), 0, dp(12))
+        }
+        content.addView(vehicleSourceText)
+        content.addView(climateControls())
+        content.addView(View(this), LinearLayout.LayoutParams(1, dp(12)))
+        val card = card()
+        listOf(
+            "空调", "压缩机", "自动空调", "主驾温度", "副驾温度", "风量",
+            "前除霜最大", "后除霜", "主驾座椅加热", "副驾座椅加热", "内循环模式", "出风模式",
+            "车速", "档位", "油量", "续航", "总里程", "小计里程", "距下次保养", "车外温度",
+            "左前胎压", "右前胎压", "左后胎压", "右后胎压",
+            "主驾车门", "副驾车门", "左后车门", "右后车门", "主驾车锁", "中控锁",
+            "主驾车窗位置", "副驾车窗位置",
+        ).forEach { key ->
+            val line = row().apply { setPadding(0, dp(8), 0, dp(8)) }
+            line.addView(label(key, 15, MUTED), LinearLayout.LayoutParams(0, -2, 1f))
+            val value = label("—", 15, TEXT, true)
+            vehicleValueViews[key] = value
+            line.addView(value)
+            card.addView(line)
+        }
+        content.addView(card)
+    }
+
+    private fun climateControls(): View {
+        val card = card()
+        card.addView(label("空调控制", 16, TEXT, true))
+        card.addView(label("写入走车上的 Hvac 接口。第三方能不能真正改空调，要上车确认。", 12, MUTED).apply {
+            setPadding(0, dp(4), 0, dp(8))
+        })
+        fun rowOf(vararg items: Pair<String, () -> Boolean>) {
+            val line = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            items.forEachIndexed { index, (title, click) ->
+                val chip = label(title, 13, TEXT, true).apply {
+                    gravity = Gravity.CENTER
+                    setPadding(dp(8), dp(12), dp(8), dp(12))
+                    background = roundedR(RAISED, 12, CONTROL_BORDER)
+                    isClickable = true
+                    setOnClickListener {
+                        val ok = click()
+                        android.widget.Toast.makeText(
+                            this@DiPlayActivity,
+                            if (ok) "已发送：$title" else "这次没有写进去：$title",
+                            android.widget.Toast.LENGTH_SHORT,
+                        ).show()
+                        refreshVehiclePage()
+                    }
+                }
+                line.addView(chip, LinearLayout.LayoutParams(0, -2, 1f).apply { if (index > 0) leftMargin = dp(8) })
+            }
+            card.addView(line, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
+        }
+        rowOf("打开空调" to { vehicleControl.setPower(true) }, "关闭空调" to { vehicleControl.setPower(false) })
+        rowOf("温度 -" to { vehicleControl.nudgeTemperature(-0.5) }, "温度 +" to { vehicleControl.nudgeTemperature(0.5) })
+        rowOf("风量 -" to { vehicleControl.nudgeFan(-1) }, "风量 +" to { vehicleControl.nudgeFan(1) })
+        rowOf("前除霜" to { vehicleControl.setFrontDefrostMax(true) }, "后除霜" to { vehicleControl.setRearDefrost(true) })
+        rowOf("主驾加热" to { vehicleControl.setDriverSeatHeat(true) }, "副驾加热" to { vehicleControl.setPassengerSeatHeat(true) })
+        return card
+    }
+
+    private fun toolsPage(content: LinearLayout) {
+        content.addView(label("工具箱", 22, TEXT, true))
+        content.addView(label("这些能力做在本应用里，不再跳到 HY 工具箱。底盘写入只在 P 档且静止时发出。", 13, MUTED).apply {
+            setPadding(0, dp(6), 0, dp(12))
+        })
+        content.addView(chassisCard())
+        content.addView(View(this), LinearLayout.LayoutParams(1, dp(12)))
+        content.addView(avmCard())
+        content.addView(View(this), LinearLayout.LayoutParams(1, dp(12)))
+        content.addView(wheelCard())
+    }
+
+    private fun chassisCard(): View {
+        val card = card()
+        card.addView(label("驾驶模式 / ESC / 转向力", 16, TEXT, true))
+        card.addView(label(Cs11ChassisControl.statusLine(), 12, MUTED).apply { setPadding(0, dp(4), 0, dp(8)) })
+        fun chip(title: String, click: () -> Boolean) = label(title, 13, TEXT, true).apply {
+            gravity = Gravity.CENTER
+            setPadding(dp(8), dp(12), dp(8), dp(12))
+            background = roundedR(RAISED, 12, CONTROL_BORDER)
+            isClickable = true
+            setOnClickListener {
+                val ok = click()
+                android.widget.Toast.makeText(this@DiPlayActivity, if (ok) "已发送：$title" else "未发送：$title", android.widget.Toast.LENGTH_SHORT).show()
+                render()
+            }
+        }
+        val modes = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        listOf("舒适" to 1, "经济" to 2, "运动" to 3).forEachIndexed { index, (title, mode) ->
+            modes.addView(chip(title) { Cs11ChassisControl.setDriveMode(mode) }, LinearLayout.LayoutParams(0, -2, 1f).apply { if (index > 0) leftMargin = dp(8) })
+        }
+        card.addView(modes)
+        val steer = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        listOf("转向轻" to 1, "转向中" to 2, "转向重" to 3).forEachIndexed { index, (title, level) ->
+            steer.addView(chip(title) { Cs11ChassisControl.setSteerLevel(level) }, LinearLayout.LayoutParams(0, -2, 1f).apply { if (index > 0) leftMargin = dp(8) })
+        }
+        card.addView(steer, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
+        val esc = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        esc.addView(chip("ESC 运动开") { Cs11ChassisControl.setEscSport(true) }, LinearLayout.LayoutParams(0, -2, 1f))
+        esc.addView(chip("ESC 运动关") { Cs11ChassisControl.setEscSport(false) }, LinearLayout.LayoutParams(0, -2, 1f).apply { leftMargin = dp(8) })
+        card.addView(esc, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
+        return card
+    }
+
+    private fun avmCard(): View {
+        val card = card()
+        card.addView(label("360 唤醒", 16, TEXT, true))
+        card.addView(label("最近一次：${Cs11AvmWake.lastReason}", 12, MUTED).apply { setPadding(0, dp(4), 0, dp(8)) })
+        fun toggle(title: String, value: Boolean, set: (Boolean) -> Unit) {
+            card.addView(label("$title：${if (value) "开" else "关"}", 14, ACCENT, true).apply {
+                setPadding(0, dp(8), 0, dp(4))
+                isClickable = true
+                setOnClickListener { set(!value); render() }
+            })
+        }
+        toggle("转向灯唤醒", Cs11AvmWake.turnEnabled) { Cs11AvmWake.turnEnabled = it }
+        toggle("雷达唤醒", Cs11AvmWake.radarEnabled) { Cs11AvmWake.radarEnabled = it }
+        toggle("R 档唤醒", Cs11AvmWake.reverseEnabled) { Cs11AvmWake.reverseEnabled = it }
+        card.addView(label("立即打开 360", 15, ACCENT, true).apply {
+            setPadding(0, dp(10), 0, 0)
+            isClickable = true
+            setOnClickListener { Cs11AvmWake.open(this@DiPlayActivity, "手动打开") }
+        })
+        return card
+    }
+
+    private fun wheelCard(): View {
+        val keys = card()
+        keys.addView(label("方向盘按键", 16, TEXT, true))
+        wheelStatusText = label("点学习后按方向盘。应用会向车机按键服务申请拦截已学习的键。", 12, MUTED).apply {
+            setPadding(0, dp(4), 0, dp(8))
+        }
+        keys.addView(wheelStatusText)
+        keys.addView(label("学习下一个按键", 15, ACCENT, true).apply {
+            setPadding(0, dp(8), 0, dp(8))
+            isClickable = true
+            setOnClickListener {
+                Cs11WheelKeys.learning = true
+                wheelStatusText?.text = "请按方向盘按键"
+            }
+        })
+        Cs11WheelKeys.learned(this).forEach { code ->
+            val line = row().apply { setPadding(0, dp(8), 0, dp(8)) }
+            line.addView(label(Cs11WheelKeys.label(code), 14, TEXT, true), LinearLayout.LayoutParams(0, -2, 1f))
+            val current = Cs11WheelKeys.actionFor(this, code)
+            line.addView(label(Cs11WheelKeys.actionLabel(current), 14, ACCENT, true).apply {
+                isClickable = true
+                setOnClickListener {
+                    val actions = Cs11WheelKeys.ACTIONS
+                    val next = actions[(actions.indexOfFirst { it.first == current } + 1) % actions.size]
+                    Cs11WheelKeys.save(this@DiPlayActivity, code, next.first)
+                    render()
+                }
+            })
+            keys.addView(line)
+        }
+        return keys
+    }
+
+    private fun startVehicleWatch() {
+        vehicleReader.startWatch { refreshVehiclePage() }
+        handler.removeCallbacks(vehicleRefresh)
+        handler.post(vehicleRefresh)
+    }
+
+    private fun stopVehicleWatch() {
+        handler.removeCallbacks(vehicleRefresh)
+        vehicleReader.stopWatch()
+    }
+
+    private fun refreshVehiclePage() {
+        WorkerThreads.create("lkdah-vehicle", Runnable {
+            val snapshot = runCatching { vehicleReader.read() }.getOrElse { Cs11VehicleSnapshot.UNAVAILABLE }
+            handler.post { applyVehicleSnapshot(snapshot) }
+        }).start()
+    }
+
+    private fun applyVehicleSnapshot(snapshot: Cs11VehicleSnapshot) {
+        if (page != "vehicle") return
+        vehicleSourceText?.text = snapshot.source
+        snapshot.rows.forEach { (key, value) -> vehicleValueViews[key]?.text = value }
+    }
+
     private fun card() = SettingsWidgets.createCard(this, nightPalette)
     private fun column() = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; layoutParams = LinearLayout.LayoutParams(-1, -2) }
     private fun row() = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; layoutParams = LinearLayout.LayoutParams(-1, -2) }
